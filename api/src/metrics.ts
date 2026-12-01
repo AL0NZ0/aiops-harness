@@ -1,5 +1,6 @@
 import type { AuthService } from './auth.ts'
 import type { Platform, MetricsSnapshot } from './platform.ts'
+import { VERSION } from './version.ts'
 
 /**
  * 进程内计数器注册表。只保留进程生命周期内的累计值，重启清零；
@@ -48,6 +49,12 @@ export async function renderMetrics(
       type: 'gauge',
       name: 'aiops_uptime_seconds',
       samples: [{ value: Math.max(0, Math.round((now - startedAt) / 1000)) }],
+    },
+    {
+      help: '平台版本信息，恒为 1',
+      type: 'gauge',
+      name: 'aiops_build_info',
+      samples: [{ labels: { version: VERSION }, value: 1 }],
     },
     taskLines(snapshot),
     {

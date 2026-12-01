@@ -5,6 +5,7 @@ import { incCounter, renderMetrics, resetCounters } from '../src/metrics.ts'
 import type { Platform } from '../src/platform.ts'
 import { MemoryStore } from '../src/store.ts'
 import type { Approval, Task } from '../src/types.ts'
+import { VERSION } from '../src/version.ts'
 
 function fakePlatform(): Platform {
   return {
@@ -26,6 +27,7 @@ test('Prometheus 文本包含任务、审批、工具、MCP 和计数器', async
   const text = await renderMetrics(fakePlatform(), undefined, Date.now() - 5_000)
   assert.match(text, /aiops_up 1/)
   assert.match(text, /aiops_uptime_seconds [5-9]/)
+  assert.ok(text.includes(`aiops_build_info{version="${VERSION}"} 1`))
   assert.match(text, /aiops_tasks\{status="running"\} 2/)
   assert.match(text, /aiops_tasks\{status="succeeded"\} 0/)
   assert.match(text, /aiops_approvals\{status="pending"\} 3/)

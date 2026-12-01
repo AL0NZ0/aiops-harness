@@ -17,6 +17,7 @@ import type { ModelProviderStore, ModelRegistry } from './model-providers.ts'
 import { NOTIFICATION_TYPES, type NotificationStore, type Notifier } from './notifications.ts'
 import type { Platform } from './platform.ts'
 import type { Role, TaskEvent } from './types.ts'
+import { VERSION } from './version.ts'
 
 interface ServerOptions {
   internalToken: string
@@ -173,6 +174,7 @@ async function handle(
   if (method === 'GET' && url.pathname === '/health') {
     sendJson(res, 200, {
       ok: true,
+      version: VERSION,
       features: { finishTask: true, auth: Boolean(options.auth), tls: Boolean(options.tls) },
     })
     return
@@ -198,8 +200,11 @@ async function handle(
   }
   // 对外 API 规范不需要认证，方便 Agent 客户端和 OpenAPI 工具直接拉取。
   if (method === 'GET' && (url.pathname === '/openapi.json' || url.pathname === '/api/v1/openapi.json')) {
+    // info.version 跟随平台版本，避免规范文件和实际运行的构建对不上。
+    const spec = JSON.parse(await readFile(OPENAPI_FILE, 'utf8')) as { info?: { version?: string } }
+    if (spec.info) spec.info.version = VERSION
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' })
-    res.end(await readFile(OPENAPI_FILE))
+    res.end(JSON.stringify(spec))
     return
   }
   if (method === 'POST' && url.pathname === '/api/auth/login') {

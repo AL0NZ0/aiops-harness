@@ -186,6 +186,12 @@ h1, h2 { margin: 0; font-weight: 600; }
   color: var(--sidebar-muted);
   font-size: 11px;
 }
+.sidebar-version {
+  margin-left: 6px;
+  opacity: 0.75;
+  font-variant-numeric: tabular-nums;
+}
+.sidebar-version:empty { display: none; }
 
 .main {
   min-width: 0;

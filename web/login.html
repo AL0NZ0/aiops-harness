@@ -24,6 +24,8 @@
       .login-card h1 { font-size: 20px; margin-bottom: 6px; }
       .login-card p { margin: 0 0 22px; color: var(--muted); }
       .login-card label { display: block; margin-bottom: 14px; color: var(--secondary); }
+      .login-card .login-version { font-size: 12px; opacity: 0.7; }
+      .login-card .login-version:empty { display: none; }
       .login-card input { width: 100%; margin-top: 6px; }
       .login-card button { width: 100%; margin-top: 6px; }
     </style>
@@ -32,7 +34,7 @@
     <main class="login-wrap">
       <form id="login-form" class="login-card">
         <h1>AIOps Harness</h1>
-        <p>使用平台账号登录</p>
+        <p>使用平台账号登录 <span class="login-version" id="app-version"></span></p>
         <label>用户名<input name="username" autocomplete="username" required autofocus /></label>
         <label>密码<input name="password" type="password" autocomplete="current-password" required /></label>
         <p id="login-error" class="error" hidden></p>

@@ -23,6 +23,7 @@ import { Platform, type ModelResolver } from '../src/platform.ts'
 import type { ChatMessage, ChatModel } from '../src/model.ts'
 import { ModelProviderStore, ModelRegistry } from '../src/model-providers.ts'
 import { SecretBox } from '../src/secret-box.ts'
+import { VERSION } from '../src/version.ts'
 import { ToolBroker } from '../src/broker.ts'
 import { MemoryStore } from '../src/store.ts'
 import { loadSkills } from '../src/skills.ts'
@@ -1422,7 +1423,12 @@ test('对外 v1 任务 API 支持创建、工具调用、事件和结束', async
     assert.equal((await api(ctx.base, 'alice', 'GET', '/api/v1/tools')).body.tools.length > 0, true)
     const spec = await fetch(`${ctx.base}/openapi.json`)
     assert.equal(spec.status, 200)
-    assert.equal((await spec.json() as { openapi: string }).openapi, '3.1.0')
+    const specBody = await spec.json() as { openapi: string; info: { version: string } }
+    assert.equal(specBody.openapi, '3.1.0')
+    assert.equal(specBody.info.version, VERSION)
+
+    const health = await fetch(`${ctx.base}/health`).then((response) => response.json()) as { version: string }
+    assert.equal(health.version, VERSION)
   } finally {
     await ctx.close()
   }

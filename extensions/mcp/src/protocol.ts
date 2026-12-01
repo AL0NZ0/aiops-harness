@@ -1,3 +1,5 @@
+import { VERSION } from '../../../api/src/version.ts'
+
 export interface McpToolInfo {
   name: string
   description: string
@@ -72,7 +74,7 @@ export async function handleMcpMessage(message: unknown, deps: McpDeps): Promise
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: 'aiops-harness', version: '0.1.0' },
+          serverInfo: { name: 'aiops-harness', version: VERSION },
         },
       }
     }

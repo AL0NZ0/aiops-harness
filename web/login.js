@@ -12,6 +12,14 @@ function nextTarget() {
   return raw.startsWith('/') && !raw.startsWith('//') ? raw : '/'
 }
 
+fetch('/health')
+  .then((response) => response.json())
+  .then((health) => {
+    const label = document.querySelector('#app-version')
+    if (label && health.version) label.textContent = `v${health.version}`
+  })
+  .catch(() => undefined)
+
 fetch('/api/auth/me', { credentials: 'same-origin' })
   .then((response) => {
     if (response.ok) window.location.replace(nextTarget())

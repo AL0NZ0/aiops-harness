@@ -12,6 +12,7 @@ import { Platform } from '../src/platform.ts'
 import { loadSkills } from '../src/skills.ts'
 import { MemoryStore } from '../src/store.ts'
 import type { Actor, Tool } from '../src/types.ts'
+import { VERSION } from '../src/version.ts'
 
 const actors: Actor[] = [
   { id: 'alice', name: 'Alice', roles: ['operator'] },
@@ -120,6 +121,7 @@ test('远程 MCP：initialize 分配会话，任务、只读和变更工具走�
     assert.equal(init.status, 200)
     assert.ok(init.session)
     assert.equal((init.body.result as { serverInfo: { name: string } }).serverInfo.name, 'aiops-harness')
+    assert.equal((init.body.result as { serverInfo: { version: string } }).serverInfo.version, VERSION)
 
     const list = await rpc(ctx.base, { jsonrpc: '2.0', id: 2, method: 'tools/list' }, init.session)
     const names = (list.body.result as { tools: Array<{ name: string }> }).tools.map((tool) => tool.name)

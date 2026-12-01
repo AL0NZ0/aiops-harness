@@ -4408,6 +4408,8 @@ async function loadSession() {
 async function boot() {
   const health = await fetch('/health').then((item) => item.json()).catch(() => ({}))
   state.features = health.features || {}
+  const versionLabel = $('#app-version')
+  if (versionLabel && health.version) versionLabel.textContent = `v${health.version}`
   if (state.features.auth) {
     await loadSession()
   } else {
