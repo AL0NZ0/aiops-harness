@@ -504,10 +504,33 @@ export interface PlatformOverview {
     mutate: number
     mcp: number
   }
-  assets: {
-    total: number
-    untrusted: number
-  }
+  assets: AssetOverview
+}
+
+export interface AssetConnectionProblem {
+  name: string
+  /** 最近一次探测的目标，缺配置时可能是主机名或空。 */
+  target?: string
+  status: 'down' | 'blocked'
+  reason?: string
+  checkedAt?: string
+}
+
+export interface AssetOverview {
+  total: number
+  /** 未信任主机密钥的资产数（会阻止 SSH 连接）。 */
+  untrusted: number
+  /** 配置齐全且最近一次真实登录成功的资产。 */
+  up: number
+  /** 配置齐全但最近一次连接失败的资产。 */
+  down: number
+  /** 缺主机、SSH 用户、凭证或主机密钥指纹，没有发起连接的资产。 */
+  blocked: number
+  /** 配置齐全但还没探测过的资产（开机后首轮探测前）。 */
+  unchecked: number
+  /** 有连接问题（连不上或缺配置）的资产总数；problems 只返回前 10 个。 */
+  problemTotal: number
+  problems: AssetConnectionProblem[]
 }
 
 export interface ApprovalExecution {
@@ -2319,10 +2342,59 @@ export class Platform {
       knowledge: knowledgeDocuments === null ? null : { documents: knowledgeDocuments },
       mcp,
       tools,
-      assets: {
-        total: assets.length,
-        untrusted: assets.filter((asset) => !asset.sshHostKeyFingerprint).length,
-      },
+      assets: await this.assetOverview(assets),
+    }
+  }
+
+  /**
+   * 总览用资产连接汇总：配置齐全的看后台最近一次探测，缺配置的直接归类为 blocked。
+   * problems 只回前 10 个，避免资产多时把首页响应撑大；down 排在 blocked 前面。
+   */
+  private async assetOverview(assets: AssetRecord[]): Promise<AssetOverview> {
+    const problems: AssetConnectionProblem[] = []
+    let up = 0
+    let down = 0
+    let blocked = 0
+    let unchecked = 0
+    await Promise.all(
+      assets.map(async (asset) => {
+        const target = asset.ip || asset.host || undefined
+        const blockedReason = await assetSshBlockedReason(asset, this.options.credentials)
+        if (blockedReason) {
+          blocked += 1
+          problems.push({ name: asset.name, ...(target ? { target } : {}), status: 'blocked', reason: blockedReason })
+          return
+        }
+        const probe = this.assetProbes.get(asset.name)
+        if (probe?.status === 'up') {
+          up += 1
+          return
+        }
+        if (probe?.status === 'down') {
+          down += 1
+          problems.push({
+            name: asset.name,
+            ...(target ? { target } : {}),
+            status: 'down',
+            ...(probe.error ? { reason: probe.error } : {}),
+            ...(probe.checkedAt ? { checkedAt: probe.checkedAt } : {}),
+          })
+          return
+        }
+        unchecked += 1
+      }),
+    )
+    const rank = { down: 0, blocked: 1 }
+    problems.sort((a, b) => rank[a.status] - rank[b.status] || a.name.localeCompare(b.name))
+    return {
+      total: assets.length,
+      untrusted: assets.filter((asset) => !asset.sshHostKeyFingerprint).length,
+      up,
+      down,
+      blocked,
+      unchecked,
+      problemTotal: problems.length,
+      problems: problems.slice(0, 10),
     }
   }
 

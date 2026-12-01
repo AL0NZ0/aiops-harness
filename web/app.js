@@ -630,7 +630,7 @@ function renderOverview() {
   const active = (counts.queued || 0) + (counts.running || 0) + (counts.awaiting_approval || 0)
   const pending = data.approvals.pending || 0
   const tools = data.tools || { total: 0, read: 0, mutate: 0, mcp: 0 }
-  const assets = data.assets || { total: 0, untrusted: 0 }
+  const assets = data.assets || { total: 0, untrusted: 0, up: 0, down: 0, blocked: 0, unchecked: 0, problemTotal: 0, problems: [] }
   const mcp = data.mcp
   const documents = data.knowledge ? data.knowledge.documents : null
   $('#overview-stamp').textContent = `更新于 ${when(data.generatedAt)}`
@@ -729,6 +729,38 @@ function renderOverview() {
     taskHtml,
   )
 
+  const assetProblems = assets.problems || []
+  const assetFacts = []
+  if (assets.total) {
+    assetFacts.push(`可连接 ${assets.up || 0}`)
+    if (assets.down) assetFacts.push(`连不上 ${assets.down}`)
+    if (assets.blocked) assetFacts.push(`缺配置 ${assets.blocked}`)
+    if (assets.unchecked) assetFacts.push(`待检测 ${assets.unchecked}`)
+  }
+  let assetHtml
+  if (!assets.total) {
+    assetHtml = '<p class="overview-empty">还没有登记资产。</p>'
+  } else if (assetProblems.length) {
+    const rows = assetProblems.map((asset) => `
+      <button type="button" class="overview-entry" data-overview-asset="${esc(asset.name)}">
+        <span class="overview-entry-main">
+          <strong>${esc(asset.name)}</strong>
+          <span class="meta">${esc(asset.target || '未填主机')} · ${esc(asset.reason || (asset.status === 'down' ? '连接失败' : '配置不完整'))}${asset.checkedAt ? ` · ${esc(when(asset.checkedAt))}` : ''}</span>
+        </span>
+        <span class="pill ${asset.status === 'down' ? 'failed' : 'pending'}">${asset.status === 'down' ? '连不上' : '缺配置'}</span>
+      </button>
+    `).join('')
+    const more = assets.problemTotal > assetProblems.length
+      ? `<p class="overview-empty">还有 ${assets.problemTotal - assetProblems.length} 台未显示，点右上角「资产列表」查看。</p>`
+      : ''
+    assetHtml = rows + more
+  } else {
+    assetHtml = `<p class="overview-empty">${assets.unchecked
+      ? `可连接 ${assets.up || 0} · 待检测 ${assets.unchecked}，首轮连接探测完成后更新。`
+      : `${assetFacts.join(' · ') || '资产配置齐全'}，没有连接问题。`}</p>`
+  }
+  paint('#overview-assets', JSON.stringify(assets), assetHtml)
+
   const total = data.tasks.total || 0
   const segments = total > 0
     ? TASK_STATUS_ORDER
@@ -745,7 +777,7 @@ function renderOverview() {
   const facts = [
     { label: '工具', value: tools.total, sub: `只读 ${tools.read} · 变更 ${tools.mutate} · MCP ${tools.mcp}` },
     { label: 'MCP 连接', value: mcp ? mcp.servers : '—', sub: mcp ? `正常 ${mcp.ok} · 异常 ${mcp.unhealthy}` : '当前身份不可见' },
-    { label: '资产', value: assets.total, sub: `主机密钥未信任 ${assets.untrusted}` },
+    { label: '资产', value: assets.total, sub: `可连接 ${assets.up || 0} · 连不上 ${assets.down || 0} · 缺配置 ${assets.blocked || 0}` },
     { label: '任务', value: total, sub: `活跃 ${active}` },
   ]
   paint(
@@ -2728,6 +2760,15 @@ $('#view-overview').addEventListener('click', (event) => {
   const task = event.target.closest('[data-overview-task]')
   if (task) {
     openTask(task.dataset.overviewTask)
+    return
+  }
+  const asset = event.target.closest('[data-overview-asset]')
+  if (asset) {
+    state.assetQuery = asset.dataset.overviewAsset || ''
+    const search = $('#asset-search')
+    if (search) search.value = state.assetQuery
+    state.assetPage = 1
+    void switchView('asset-list')
     return
   }
   const status = event.target.closest('[data-overview-status]')

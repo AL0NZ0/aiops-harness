@@ -171,6 +171,7 @@ async function boot(options: {
     store,
     assets,
     credentials,
+    assetProbes,
     base: `http://127.0.0.1:${port}`,
     close: () => close(server),
   }
@@ -2109,6 +2110,55 @@ test('总览按当前身份汇总任务、审批和能力状态', async () => {
     assert.equal(carol.body.approvals.pending, 0)
     assert.equal(carol.body.knowledge, null)
     assert.equal(carol.body.mcp, null)
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('总览汇总资产连接状态并列出有问题的机器', async () => {
+  const ctx = await boot()
+  try {
+    const fingerprint = `SHA256:${Buffer.alloc(32, 1).toString('base64').replace(/=+$/, '')}`
+    await ctx.assets.upsert({
+      name: 'web01', ip: '10.0.1.11', sshUser: 'root', sshPassword: 'x', sshHostKeyFingerprint: fingerprint,
+    })
+    await ctx.assets.upsert({
+      name: 'db01', ip: '10.0.1.12', sshUser: 'root', sshPassword: 'x', sshHostKeyFingerprint: fingerprint,
+    })
+    // 缺指纹：不发起探测，直接标缺配置。
+    await ctx.assets.upsert({ name: 'cache01', ip: '10.0.1.13', sshUser: 'root', sshPassword: 'x' })
+    // 配置齐全但还没探测过：计入待检测。
+    await ctx.assets.upsert({
+      name: 'ops01', ip: '10.0.1.14', sshUser: 'root', sshPassword: 'x', sshHostKeyFingerprint: fingerprint,
+    })
+
+    ctx.assetProbes.set('web01', {
+      name: 'web01', status: 'down', checkedAt: '2026-01-01T00:00:00.000Z',
+      target: 'root@10.0.1.11:22', error: 'connect ECONNREFUSED 10.0.1.11:22',
+    })
+    ctx.assetProbes.set('db01', {
+      name: 'db01', status: 'up', checkedAt: '2026-01-01T00:00:00.000Z', target: 'root@10.0.1.12:22', latencyMs: 12,
+    })
+
+    const alice = await api(ctx.base, 'alice', 'GET', '/api/overview')
+    assert.equal(alice.status, 200)
+    const assets = alice.body.assets
+    // 空存储会带两个演示资产（checkout-api / payments-api），它们都缺 SSH 配置。
+    assert.equal(assets.total, 6)
+    assert.equal(assets.up, 1)
+    assert.equal(assets.down, 1)
+    assert.equal(assets.blocked, 3)
+    assert.equal(assets.unchecked, 1)
+    assert.equal(assets.untrusted, 3)
+    assert.equal(assets.problemTotal, 4)
+    assert.deepEqual(assets.problems.map((item: { name: string; status: string }) => [item.name, item.status]), [
+      ['web01', 'down'],
+      ['cache01', 'blocked'],
+      ['checkout-api', 'blocked'],
+      ['payments-api', 'blocked'],
+    ])
+    assert.match(assets.problems[0].reason, /ECONNREFUSED/)
+    assert.match(assets.problems[1].reason, /主机密钥/)
   } finally {
     await ctx.close()
   }
