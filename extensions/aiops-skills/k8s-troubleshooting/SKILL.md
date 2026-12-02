@@ -29,7 +29,7 @@ description: 排查 Kubernetes 工作负载异常（CrashLoopBackOff、Pending�
    - 再在 `message` 里搜错误关键词；`@timestamp` 是 UTC，时间窗要和现象对齐。size 控制在 50–100。0 条命中先核对字段名（`host` 还是 `host_ip`）、时区和索引日期，不要直接下「没有日志」的结论。
 6. 监控联动（`mcp.vm.*`）：
    - 用 `query_range` 看 CPU、内存、重启次数、容器 throttling、节点压力，时间窗覆盖故障前后（15m/1h/6h）。
-   - 查询限定 container/pod/node label，不要拉全集群序列；只引用明显异常的序列，写清数值和单位。
+   - 查询必须带指标名（如 `container_memory_working_set_bytes{namespace="...",pod="..."}`），并用 container/pod/node label 收窄；不要用 `{k8s_cluster="..."}`、`{namespace="..."}` 这种没有指标名的全量选择器，匹配超过 30 万条序列 VictoriaMetrics 会返回 422。想看有哪些指标或标签值，用 `mcp.vm.metrics` / `mcp.vm.label_values` / `mcp.vm.series`，不要用 `count by (__name__)` 做全量扫描。只引用明显异常的序列，写清数值和单位。
    - 正则里点号写成 `\\.`（如 `{instance=~".*17\\.(10|11|12)"}`）或用 `[.]`，不要写 `\.`；MetricsQL 双引号字符串按 Go 规则解析，写错会返回 `cannot parse string literal`。
 7. 不要为了「归属」额外调 `asset.get`：资产没登记不代表排查有问题，结论只写对象和证据。
 
