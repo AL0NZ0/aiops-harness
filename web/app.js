@@ -591,6 +591,19 @@ function renderActors() {
   syncAccountNav()
 }
 
+function pagerItems(page, pages) {
+  const picks = new Set([1, pages, page - 2, page - 1, page, page + 1, page + 2])
+  const numbers = [...picks].filter((item) => item >= 1 && item <= pages).sort((a, b) => a - b)
+  const items = []
+  let previous = 0
+  for (const number of numbers) {
+    if (previous && number - previous > 1) items.push('…')
+    items.push(number)
+    previous = number
+  }
+  return items
+}
+
 function renderPager(selector, page, size, total, kind) {
   const node = $(selector)
   if (!node) return
@@ -602,10 +615,23 @@ function renderPager(selector, page, size, total, kind) {
     return
   }
   node.hidden = false
-  paint(selector, `${kind}:${page}:${pages}:${total}`, `
-    <button type="button" class="ghost" data-page-kind="${kind}" data-page="${page - 1}" ${page <= 1 ? 'disabled' : ''}>上一页</button>
-    <span class="muted">第 ${page}/${pages} 页 · 共 ${total} 条</span>
-    <button type="button" class="ghost" data-page-kind="${kind}" data-page="${page + 1}" ${page >= pages ? 'disabled' : ''}>下一页</button>
+  const current = Math.min(Math.max(1, page), pages)
+  const button = (label, target, options = {}) => {
+    const classes = `ghost pager-btn${options.current ? ' current' : ''}`
+    const aria = options.current ? ' aria-current="page"' : ''
+    const disabled = options.disabled ? ' disabled' : ''
+    return `<button type="button" class="${classes}" data-page-kind="${kind}" data-page="${target}"${aria}${disabled}>${label}</button>`
+  }
+  const numbers = pagerItems(current, pages).map((item) => (item === '…'
+    ? '<span class="pager-gap">…</span>'
+    : button(String(item), item, { current: item === current }))).join('')
+  paint(selector, `${kind}:${current}:${pages}:${total}:${size}`, `
+    ${button('首页', 1, { disabled: current <= 1 })}
+    ${button('上一页', current - 1, { disabled: current <= 1 })}
+    ${numbers}
+    ${button('下一页', current + 1, { disabled: current >= pages })}
+    ${button('末页', pages, { disabled: current >= pages })}
+    <span class="pager-info muted">第 ${current}/${pages} 页 · 共 ${total} 条</span>
   `)
 }
 
@@ -1731,21 +1757,8 @@ function renderAssetBulk() {
   if (select) select.disabled = state.assetBulkBusy
 }
 
-function renderAssetPager(total, pages) {
-  const node = $('#asset-pager')
-  if (!node) return
-  if (pages <= 1) {
-    node.hidden = true
-    node.dataset.paint = ''
-    node.innerHTML = ''
-    return
-  }
-  node.hidden = false
-  paint('#asset-pager', `${state.assetPage}:${pages}:${total}:${state.assetPageSize}`, `
-    <button type="button" class="ghost" data-asset-page="${state.assetPage - 1}" ${state.assetPage <= 1 ? 'disabled' : ''}>上一页</button>
-    <span class="muted">第 ${state.assetPage}/${pages} 页 · 共 ${total} 条</span>
-    <button type="button" class="ghost" data-asset-page="${state.assetPage + 1}" ${state.assetPage >= pages ? 'disabled' : ''}>下一页</button>
-  `)
+function renderAssetPager(total) {
+  renderPager('#asset-pager', state.assetPage, state.assetPageSize, total, 'asset')
 }
 
 function renderAssetTable() {
@@ -1804,7 +1817,7 @@ function renderAssetTable() {
     selectAll.disabled = state.assetBulkBusy || pageAssets.length === 0
   }
   renderAssetBulk()
-  renderAssetPager(filtered.length, pages)
+  renderAssetPager(filtered.length)
 }
 
 /**
@@ -3334,9 +3347,9 @@ $('#asset-page-size').addEventListener('change', (event) => {
 })
 
 $('#asset-pager').addEventListener('click', (event) => {
-  const button = event.target.closest('[data-asset-page]')
+  const button = event.target.closest('[data-page]')
   if (!button || button.disabled) return
-  state.assetPage = Number(button.dataset.assetPage) || 1
+  state.assetPage = Number(button.dataset.page) || 1
   renderAssetTable()
 })
 
