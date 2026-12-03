@@ -108,7 +108,7 @@ const VIEW_LABELS = {
   tasks: '任务',
   approvals: '审批',
   knowledge: '知识库',
-  'asset-list': '资产列表',
+  'asset-list': '资产管理',
   credentials: '密码私钥管理',
   tools: '工具',
   skills: '技能',
@@ -873,7 +873,7 @@ function renderOverview() {
       </button>
     `).join('')
     const more = assets.problemTotal > assetProblems.length
-      ? `<p class="overview-empty">还有 ${assets.problemTotal - assetProblems.length} 台未显示，点右上角「资产列表」查看。</p>`
+      ? `<p class="overview-empty">还有 ${assets.problemTotal - assetProblems.length} 台未显示，点右上角「资产管理」查看。</p>`
       : ''
     assetHtml = rows + more
   } else {
@@ -2222,6 +2222,20 @@ function setAssetFormError(message) {
   node.textContent = message || ''
 }
 
+async function loadAssetOwnerOptions(extra = '') {
+  let owners = []
+  try {
+    const result = await api('GET', '/api/asset-owners')
+    owners = Array.isArray(result.owners) ? result.owners.filter(Boolean) : []
+  } catch {
+    // 接口不可用时退回当前身份列表，负责人仍然可以手动输入。
+    owners = state.actors.map((person) => person.name).filter(Boolean)
+  }
+  if (extra) owners.push(extra)
+  const list = $('#asset-owner-options')
+  if (list) list.innerHTML = [...new Set(owners)].map((name) => `<option value="${esc(name)}"></option>`).join('')
+}
+
 function openAssetForm(asset) {
   const modal = $('#asset-form-modal')
   const form = $('#asset-form')
@@ -2250,6 +2264,7 @@ function openAssetForm(asset) {
   }
   modal.hidden = false
   document.body.style.overflow = 'hidden'
+  void loadAssetOwnerOptions(asset?.owner || '')
   // 编辑时名称只读，焦点放在第一个可编辑字段，避免看起来还能改。
   form.elements.namedItem(asset ? 'host' : 'name')?.focus()
 }
@@ -2751,7 +2766,7 @@ function switchView(view) {
   const previous = state.view
   state.view = view
   if (previous !== view) clearTransientFeedback()
-  // 离开资产列表就清掉勾选和页码，别让下次进来还挂着上一轮的「已选 N 个」和旧勾选。
+  // 离开资产管理页就清掉勾选和页码，别让下次进来还挂着上一轮的「已选 N 个」和旧勾选。
   if (previous === 'asset-list' && view !== 'asset-list') {
     state.assetSelected.clear()
     state.assetPage = 1

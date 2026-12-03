@@ -943,6 +943,7 @@ function match(method: string, pathname: string): { params: Record<string, strin
     { method: 'POST', pattern: /^\/api\/knowledge\/docs$/, handle: saveKnowledgeDocument },
     { method: 'DELETE', pattern: /^\/api\/knowledge\/docs\/([^/]+)$/, handle: deleteKnowledgeDocument },
     { method: 'GET', pattern: /^\/api\/assets$/, handle: listAssets },
+    { method: 'GET', pattern: /^\/api\/asset-owners$/, handle: listAssetOwners },
     { method: 'POST', pattern: /^\/api\/assets$/, handle: saveAsset },
     { method: 'GET', pattern: /^\/api\/assets\/export$/, handle: exportAssets },
     { method: 'POST', pattern: /^\/api\/assets\/import$/, handle: importAssets },
@@ -1515,6 +1516,20 @@ async function document(ctx: Ctx): Promise<void> {
 async function listAssets(ctx: Ctx): Promise<void> {
   const assets = await ctx.platform.listAssets(ctx.actorId)
   sendJson(ctx.res, 200, { assets, probes: ctx.platform.listAssetProbes(ctx.actorId) })
+}
+
+/** 资产负责人候选：只返回启用账号的显示名，供弹窗联想输入；不提供账号详情。 */
+async function listAssetOwners(ctx: Ctx): Promise<void> {
+  if (!ctx.authService) {
+    sendJson(ctx.res, 200, { owners: ctx.platform.listActors().map((actor) => actor.name) })
+    return
+  }
+  requireWebSession(ctx)
+  const users = await ctx.authService.listUsers()
+  const owners = [...new Set(users
+    .filter((user) => user.status === 'active')
+    .map((user) => user.displayName || user.username))]
+  sendJson(ctx.res, 200, { owners })
 }
 
 /** 导出资产表；空平台导出的就是模板。 */

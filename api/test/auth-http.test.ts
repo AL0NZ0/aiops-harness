@@ -106,6 +106,34 @@ test('账号模式下未登录访问控制台跳登录页，登录页和静态�
   }
 })
 
+test('资产负责人候选只返回启用账号显示名，且只允许网页会话', async () => {
+  const ctx = await boot()
+  try {
+    await ctx.auth.createUser({ username: 'bob', password: PASSWORD, displayName: 'Bob 负责人', roles: ['viewer'] })
+    const gone = await ctx.auth.createUser({ username: 'gone', password: PASSWORD, displayName: '已停用', roles: ['viewer'] })
+    await ctx.auth.updateUser(gone.id, { status: 'disabled' })
+
+    assert.equal((await fetch(`${ctx.base}/api/asset-owners`)).status, 401)
+
+    const alice = await session(ctx.base, 'alice')
+    const response = await fetch(`${ctx.base}/api/asset-owners`, { headers: { cookie: alice.cookie } })
+    assert.equal(response.status, 200)
+    const body = await response.json() as { owners: string[] }
+    assert.deepEqual(Object.keys(body), ['owners'])
+    assert.ok(body.owners.includes('alice'))
+    assert.ok(body.owners.includes('Bob 负责人'))
+    assert.ok(!body.owners.includes('已停用'))
+
+    const key = await ctx.auth.createApiKey(ctx.user.id, { name: 'reader', scopes: ['tasks:read'] })
+    const viaKey = await fetch(`${ctx.base}/api/asset-owners`, {
+      headers: { authorization: `Bearer ${key.token}` },
+    })
+    assert.equal(viaKey.status, 403)
+  } finally {
+    await ctx.close()
+  }
+})
+
 test('登录成功下发 HttpOnly Cookie，会话可访问 /api/auth/me，登出后失效', async () => {
   const ctx = await boot()
   try {
