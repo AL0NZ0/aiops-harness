@@ -134,6 +134,8 @@ const PAGES: Record<string, string> = {
   '/app.css': 'app.css',
   '/app.js': 'app.js',
   '/logo.png': 'logo.png',
+  '/favicon.png': 'favicon.png',
+  '/apple-touch-icon.png': 'apple-touch-icon.png',
 }
 
 interface RateLimit {
