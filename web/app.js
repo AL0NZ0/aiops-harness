@@ -55,6 +55,7 @@ const NOTIFICATION_EVENTS = {
   'mcp.recovered': 'MCP 恢复',
   'mcp.tools_changed': 'MCP 工具集变化',
   'asset.host_key_changed': 'SSH 主机密钥更换',
+  'asset.connection_abnormal': '资产连接异常',
   'api_key.expiring': 'API Key 即将过期',
 }
 

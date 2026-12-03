@@ -27,6 +27,7 @@ import { VERSION } from '../src/version.ts'
 import { ToolBroker } from '../src/broker.ts'
 import { MemoryStore } from '../src/store.ts'
 import { loadSkills } from '../src/skills.ts'
+import type { NotificationEvent } from '../src/notifications.ts'
 import type { Actor, Approval, Task, Tool } from '../src/types.ts'
 import { compose } from '../src/compose.ts'
 
@@ -54,6 +55,7 @@ async function boot(options: {
   allowAdminSelfApproval?: boolean
   agentMaxSteps?: number
   securityEvent?: (type: string, detail: Record<string, unknown>) => void
+  notify?: (event: NotificationEvent) => void
 } = {}) {
   const world = {
     pods: [
@@ -158,6 +160,7 @@ async function boot(options: {
     ...(options.allowAdminSelfApproval !== undefined ? { allowAdminSelfApproval: options.allowAdminSelfApproval } : {}),
     ...(options.agentMaxSteps !== undefined ? { agentMaxSteps: options.agentMaxSteps } : {}),
     ...(options.securityEvent ? { securityEvent: options.securityEvent } : {}),
+    ...(options.notify ? { notify: options.notify } : {}),
   })
   const server = createServer(platform, {
     internalToken: 'test-token',
@@ -401,7 +404,8 @@ test('资产保存持久化跳板机，并拒绝不存在或自环的跳板机',
 })
 
 test('资产连接测试只对配置齐全的资产真实登录 SSH，缺配置不探测', async () => {
-  const ctx = await boot()
+  const notifications: NotificationEvent[] = []
+  const ctx = await boot({ notify: (event) => notifications.push(event) })
   const probeServer = await listenSshHost({ user: 'tester', password: 'probe-secret' })
   const closedPort = await closedTcpPort()
   const fakeFingerprint = `SHA256:${Buffer.alloc(32, 7).toString('base64').replace(/=+$/, '')}`
@@ -435,6 +439,14 @@ test('资产连接测试只对配置齐全的资产真实登录 SSH，缺配置�
     // 端口没人监听 → down。
     assert.equal(byName['probe-down'].status, 'down')
     assert.match(String(byName['probe-down'].error), /连接被拒绝|ECONNREFUSED|连接失败/)
+    // 首次从非 down 变成 down 时汇总发一条通知，只列失败资产。
+    const abnormal = notifications.filter((event) => event.type === 'asset.connection_abnormal')
+    assert.equal(abnormal.length, 1)
+    assert.match(abnormal[0].title, /资产连接异常：probe-down/)
+    assert.match(abnormal[0].text, /probe-down/)
+    assert.match(abnormal[0].text, new RegExp(`127\\.0\\.0\\.1:${closedPort}`))
+    assert.equal(abnormal[0].detail?.assets, 'probe-down')
+    assert.equal(abnormal[0].detail?.count, 1)
     // 缺凭证 / 缺信任指纹 / 缺主机：不发起连接，只给原因。
     for (const name of ['probe-nocred', 'probe-untrusted', 'probe-nohost']) {
       assert.equal(byName[name].status, 'unknown')
@@ -471,6 +483,8 @@ test('资产连接测试只对配置齐全的资产真实登录 SSH，缺配置�
     const probes = ctx.platform.listAssetProbes('alice')
     assert.equal(probes['probe-down'], undefined)
     assert.equal(probes['probe-up'].status, 'up')
+    // 持续异常不重复通知。
+    assert.equal(notifications.filter((event) => event.type === 'asset.connection_abnormal').length, 1)
   } finally {
     await probeServer.close()
     await ctx.close()

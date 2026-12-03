@@ -17,6 +17,7 @@ export const NOTIFICATION_TYPES = [
   'mcp.recovered',
   'mcp.tools_changed',
   'asset.host_key_changed',
+  'asset.connection_abnormal',
   'api_key.expiring',
 ] as const
 

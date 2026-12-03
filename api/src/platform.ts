@@ -1626,9 +1626,11 @@ export class Platform {
       for (const name of [...this.assetProbes.keys()]) {
         if (!keep.has(name)) this.assetProbes.delete(name)
       }
+      const newlyDown: AssetProbeResult[] = []
       const results = await mapLimit(all, 4, async (asset): Promise<AssetProbeResult> => {
         const host = asset.ip || asset.host
         const target = host ? `${host}:${asset.sshPort ?? 22}` : undefined
+        const previousStatus = this.assetProbes.get(asset.name)?.status
         const blocked = await assetSshBlockedReason(asset, this.options.credentials)
         if (blocked) {
           const result: AssetProbeResult = {
@@ -1674,11 +1676,14 @@ export class Platform {
             error: message,
           }
           this.assetProbes.set(asset.name, result)
+          // 只在状态从非 down 变成 down 时通知，避免每轮探测重复告警。
+          if (previousStatus !== 'down') newlyDown.push(result)
           return result
         } finally {
           clearTimeout(timer)
         }
       })
+      if (newlyDown.length) this.notifyAssetConnectionAbnormal(newlyDown, checkedAt)
       return { checkedAt, results }
     } finally {
       this.assetProbeRunning = false
@@ -3243,6 +3248,24 @@ export class Platform {
     } catch {
       // 审计旁路失败不影响巡检。
     }
+  }
+
+  /** 资产由非 down 变为 down 时汇总一条通知，列出资产名、目标和失败原因。 */
+  private notifyAssetConnectionAbnormal(results: AssetProbeResult[], checkedAt: string): void {
+    const sorted = [...results].sort((a, b) => a.name.localeCompare(b.name))
+    const shown = sorted.slice(0, 10)
+    const lines = shown.map((item) =>
+      `- ${item.name}${item.target ? `（${item.target}）` : ''}：${item.error ?? 'SSH 连接失败'}`,
+    )
+    if (sorted.length > shown.length) lines.push(`- 其余 ${sorted.length - shown.length} 台未列出`)
+    const assets = sorted.map((item) => item.name)
+    this.notify(
+      'asset.connection_abnormal',
+      sorted.length === 1 ? `资产连接异常：${sorted[0].name}` : `资产连接异常（${sorted.length} 台）`,
+      `后台 SSH 探测失败：\n${lines.join('\n')}`,
+      `asset.connection_abnormal:${assets.join(',')}`,
+      { count: sorted.length, assets: assets.join(', '), checkedAt },
+    )
   }
 
   private notifyApprovalPending(approvalId: string, tool: string, taskId: string, ownerId: string): void {
