@@ -28,7 +28,7 @@ import { ToolBroker } from '../src/broker.ts'
 import { MemoryStore } from '../src/store.ts'
 import { loadSkills } from '../src/skills.ts'
 import type { NotificationEvent } from '../src/notifications.ts'
-import type { Actor, Approval, Task, Tool } from '../src/types.ts'
+import type { Actor, Approval, Task, TaskEvent, Tool } from '../src/types.ts'
 import { compose } from '../src/compose.ts'
 
 const { Server: Ssh2Server } = createRequire(import.meta.url)('ssh2') as { Server: typeof SshServer }
@@ -1238,6 +1238,41 @@ test('模型流式输出按步骤合并成一条 model.delta，不再逐段落�
     const deltas = events.filter((event: { type: string }) => event.type === 'model.delta')
     assert.equal(deltas.length, 1)
     assert.equal(deltas[0].data.text, '第一段第二段')
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('运行中的 model.delta 从内存合并返回，结束后落成正式事件', async () => {
+  let release: (() => void) | undefined
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const model: ChatModel = {
+    async complete(input) {
+      input.onDelta?.('实时')
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      input.onDelta?.('输出')
+      await gate
+      return { content: '实时输出', toolCalls: [] }
+    },
+  }
+  const ctx = await boot({ model })
+  try {
+    const created = await api(ctx.base, 'alice', 'POST', '/api/tasks', { prompt: '实时输出测试' })
+    const taskId = created.body.task.id as string
+    let live: TaskEvent | undefined
+    for (let index = 0; index < 100 && !live; index += 1) {
+      const events = await ctx.platform.listEvents('alice', taskId)
+      live = events.find((event) => (event.data as { live?: boolean } | undefined)?.live === true)
+      if (!live) await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    assert.equal((live?.data as { text?: string } | undefined)?.text, '实时输出')
+    release?.()
+    const task = await ctx.platform.waitUntil(taskId, (item) => item.status === 'succeeded', 5000)
+    const events = await ctx.platform.listEvents('alice', task.id)
+    const deltas = events.filter((event) => event.type === 'model.delta')
+    assert.equal(deltas.length, 1)
+    assert.equal((deltas[0]?.data as { text?: string } | undefined)?.text, '实时输出')
+    assert.equal(events.some((event) => (event.data as { live?: boolean } | undefined)?.live === true), false)
   } finally {
     await ctx.close()
   }
