@@ -638,7 +638,7 @@
           </label>
           <label class="skill-field">
             接入方式
-            <select name="format">
+            <select name="format" id="alert-format">
               <option value="nightingale">夜莺 v6</option>
               <option value="alertmanager">Alertmanager</option>
               <option value="generic">通用 JSON</option>
@@ -646,13 +646,13 @@
           </label>
           <label class="skill-field">
             归属账号
-            <select name="actorId" required></select>
+            <select name="actorId" id="alert-actor" required></select>
           </label>
         </div>
         <div class="composer-row">
           <label class="skill-field">
             排查最高级别
-            <select name="maxSeverity">
+            <select name="maxSeverity" id="alert-severity">
               <option value="1">P1 仅最高级</option>
               <option value="2" selected>P1-P2（默认）</option>
               <option value="3">P1-P3 全部</option>
@@ -664,7 +664,7 @@
           </label>
           <label class="skill-field">
             默认技能
-            <select name="skill"></select>
+            <select name="skill" id="alert-skill"></select>
           </label>
         </div>
         <div class="composer-row">

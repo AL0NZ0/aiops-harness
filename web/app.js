@@ -1656,6 +1656,7 @@ function syncAlertModelOptions() {
     .map((name) => `<option value="${esc(name)}">${esc(name)}</option>`)
     .join('')}`
   model.value = selected && (selected.models || []).includes(previous) ? previous : ''
+  alertModelPicker?.sync()
 }
 
 function renderAlertSources() {
@@ -1729,6 +1730,12 @@ function openAlertSourceEditor(source) {
   providerSelect.value = source?.provider || ''
   syncAlertModelOptions()
   if (source?.model) form.elements.namedItem('model').value = source.model
+  alertFormatPicker?.sync()
+  alertActorPicker?.sync()
+  alertSeverityPicker?.sync()
+  alertSkillPicker?.sync()
+  alertProviderPicker?.sync()
+  alertModelPicker?.sync()
   const webhookContainer = $('#alert-webhooks')
   const selectedWebhooks = new Set(source?.notifyWebhookIds || [])
   if (webhookContainer) {
@@ -2173,6 +2180,12 @@ let taskProviderPicker = null
 let taskModelPicker = null
 let userRolePicker = null
 let notificationFormatPicker = null
+let alertFormatPicker = null
+let alertActorPicker = null
+let alertSeverityPicker = null
+let alertSkillPicker = null
+let alertProviderPicker = null
+let alertModelPicker = null
 
 const selectPickers = new Set()
 let selectPickerOutsideBound = false
@@ -3645,6 +3658,12 @@ taskModelPicker = setupSelectPicker('task-model')
 setupSelectPicker('top-k')
 userRolePicker = setupSelectPicker('user-role')
 notificationFormatPicker = setupSelectPicker('notification-format')
+alertFormatPicker = setupSelectPicker('alert-format')
+alertActorPicker = setupSelectPicker('alert-actor')
+alertSeverityPicker = setupSelectPicker('alert-severity')
+alertSkillPicker = setupSelectPicker('alert-skill')
+alertProviderPicker = setupSelectPicker('alert-provider')
+alertModelPicker = setupSelectPicker('alert-model')
 
 $('#asset-create')?.addEventListener('click', () => openAssetForm())
 $('#known-hosts-open')?.addEventListener('click', openKnownHosts)
