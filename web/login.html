@@ -11,23 +11,26 @@
         display: grid;
         place-items: center;
         padding: 24px;
-        background: radial-gradient(circle at top, #e8f3ff 0, var(--bg) 46%);
+        background:
+          radial-gradient(1200px 480px at 50% -10%, #dbeafe 0, rgba(219, 234, 254, 0) 70%),
+          var(--bg);
       }
       .login-card {
-        width: min(380px, 100%);
+        width: min(400px, 100%);
         background: var(--card);
         border: 1px solid var(--line);
-        border-radius: 8px;
-        padding: 28px;
-        box-shadow: 0 18px 48px rgba(15, 23, 42, 0.08);
+        border-radius: 10px;
+        padding: 32px;
+        box-shadow: 0 22px 56px rgba(15, 23, 42, 0.1);
       }
-      .login-card h1 { font-size: 20px; margin-bottom: 6px; }
-      .login-card p { margin: 0 0 22px; color: var(--muted); }
-      .login-card label { display: block; margin-bottom: 14px; color: var(--secondary); }
+      .login-card h1 { font-size: 22px; line-height: 30px; margin-bottom: 6px; }
+      .login-card > p { margin: 0 0 26px; color: var(--muted); font-size: 13px; }
+      .login-card label { display: block; margin-bottom: 16px; color: var(--secondary); font-size: 13px; }
       .login-card .login-version { font-size: 12px; opacity: 0.7; }
       .login-card .login-version:empty { display: none; }
-      .login-card input { width: 100%; margin-top: 6px; }
-      .login-card button { width: 100%; margin-top: 6px; }
+      .login-card input { width: 100%; height: 38px; margin-top: 8px; padding: 0 12px; }
+      .login-card .error { margin: 0 0 14px; padding: 8px 10px; }
+      .login-card button { width: 100%; height: 40px; margin-top: 8px; font-size: 14px; }
     </style>
   </head>
   <body>

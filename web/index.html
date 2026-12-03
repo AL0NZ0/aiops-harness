@@ -275,14 +275,16 @@
       <div class="toolbar asset-toolbar">
         <input id="asset-search" type="search" placeholder="搜索名称 / 主机 / IP / 负责人 / 环境 / 凭证" autocomplete="off" spellcheck="false" />
         <span id="asset-list-meta" class="muted"></span>
-        <button type="button" class="ghost" id="asset-export">导出 Excel</button>
-        <button type="button" class="ghost" id="asset-import-pick">导入 Excel</button>
         <input type="file" id="asset-import-file" accept=".xlsx,.xls" hidden />
-        <label class="muted asset-import-mode" title="不勾选时同名资产跳过，勾选后按表格内容覆盖">
-          <input type="checkbox" id="asset-import-overwrite" /> 覆盖同名资产
-        </label>
-        <button type="button" class="primary" data-goto-view="asset-manage">新增资产</button>
-        <button type="button" class="ghost" data-goto-view="credentials">管理密码/私钥</button>
+        <div class="toolbar-actions">
+          <label class="muted asset-import-mode" title="不勾选时同名资产跳过，勾选后按表格内容覆盖">
+            <input type="checkbox" id="asset-import-overwrite" /> 覆盖同名资产
+          </label>
+          <button type="button" class="ghost" id="asset-export">导出 Excel</button>
+          <button type="button" class="ghost" id="asset-import-pick">导入 Excel</button>
+          <button type="button" class="ghost" data-goto-view="credentials">管理密码/私钥</button>
+          <button type="button" class="primary" data-goto-view="asset-manage">新增资产</button>
+        </div>
       </div>
       <div id="asset-bulk" class="toolbar asset-bulk" hidden>
         <strong id="asset-selected-count"></strong>
@@ -476,7 +478,7 @@
       </div>
       <p id="model-notice" class="notice" hidden></p>
       <div class="toolbar">
-        <button type="button" class="ghost" id="model-new">新增 Provider</button>
+        <button type="button" class="primary" id="model-new">新增 Provider</button>
         <button type="button" class="ghost" id="model-reload">刷新</button>
       </div>
       <div class="table-wrap">
@@ -597,7 +599,7 @@
         </div>
       </form>
       <div class="toolbar">
-        <button type="button" class="ghost" id="notification-new">新增 Webhook</button>
+        <button type="button" class="primary" id="notification-new">新增 Webhook</button>
         <button type="button" class="ghost" id="notification-reload">刷新</button>
       </div>
       <div class="table-wrap">
@@ -663,7 +665,7 @@
       <p id="alert-source-notice" class="notice" hidden></p>
       <p id="alert-token" class="notice warn-text mono" hidden></p>
       <div class="toolbar">
-        <button type="button" class="ghost" id="alert-source-new">新增接入源</button>
+        <button type="button" class="primary" id="alert-source-new">新增接入源</button>
         <button type="button" class="ghost" id="alert-source-reload">刷新</button>
       </div>
       <div class="table-wrap">

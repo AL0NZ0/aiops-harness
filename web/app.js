@@ -1292,7 +1292,7 @@ function renderMcp() {
   const rows = servers.length ? servers.map((server) => {
     const health = healthByName[server.name]
     const healthText = !health ? '未检测' : health.reviewRequired ? '需复核' : health.ok ? '正常' : '异常'
-    const healthClass = !health ? 'muted' : health.reviewRequired ? 'warn-text' : health.ok ? 'ok-text' : 'error-text'
+    const healthTone = !health ? 'muted' : health.reviewRequired ? 'warn' : health.ok ? 'ok' : 'bad'
     const changes = health?.changedTools
     const changeParts = changes ? [
       changes.added?.length ? `新增 ${changes.added.join('、')}` : '',
@@ -1314,8 +1314,8 @@ function renderMcp() {
         <td>${esc(server.name)}</td>
         <td>MCP</td>
         <td>${esc(server.url || '-')}</td>
-        <td class="${headerNames.length ? 'ok-text' : 'muted'}"${authTitle}>${authText}</td>
-        <td class="${healthClass}"${healthTitle}>${healthText}${reviewButton}</td>
+        <td${authTitle}>${stateLabel(authText, headerNames.length ? 'ok' : 'muted')}</td>
+        <td${healthTitle}>${stateLabel(healthText, healthTone)}${reviewButton}</td>
       </tr>
     `
   }).join('') : '<tr><td colspan="6" class="empty">还没有 MCP 连接。</td></tr>'
@@ -2084,11 +2084,16 @@ function canViewSecurity() {
   return isAdmin() || Boolean(state.me?.roles?.includes('auditor') || actorIs('auditor'))
 }
 
-function keyStatus(key) {
-  if (key.revokedAt) return '已吊销'
-  if (key.expiresAt && key.expiresAt <= new Date().toISOString()) return '已过期'
-  if (key.expiringSoon) return '即将过期'
-  return '有效'
+/** 表格状态统一用「圆点 + 文字」，tone 取 ok / warn / bad / muted。 */
+function stateLabel(text, tone = 'muted') {
+  return `<span class="state ${tone}">${esc(text)}</span>`
+}
+
+function keyState(key) {
+  if (key.revokedAt) return stateLabel('已吊销', 'muted')
+  if (key.expiresAt && key.expiresAt <= new Date().toISOString()) return stateLabel('已过期', 'bad')
+  if (key.expiringSoon) return stateLabel('即将过期', 'warn')
+  return stateLabel('有效', 'ok')
 }
 
 function accountViews() {
@@ -2199,7 +2204,7 @@ function renderAccount() {
         <td>${when(key.createdAt)}</td>
         <td>${key.lastUsedAt ? when(key.lastUsedAt) : '—'}</td>
         <td>${key.expiresAt ? when(key.expiresAt) : '永不过期'}</td>
-        <td>${keyStatus(key)}</td>
+        <td>${keyState(key)}</td>
         <td>${key.revokedAt ? '' : `<button type="button" class="link" data-rotate-key="${esc(key.id)}">轮换</button> <button type="button" class="link danger-link" data-revoke-key="${esc(key.id)}">吊销</button>`}</td>
       </tr>
     `).join('')
@@ -2216,7 +2221,7 @@ function renderAccount() {
         <td class="mono">${esc(user.roles.join(', '))}</td>
         <td>${esc(user.source)}</td>
         <td>${user.hasPassword ? '密码 + API key' : '仅 API key'}</td>
-        <td>${user.status === 'disabled' ? '已停用' : lockedUsers.has(user.username) ? '正常（锁定中）' : '正常'}</td>
+        <td>${user.status === 'disabled' ? stateLabel('已停用', 'muted') : lockedUsers.has(user.username) ? stateLabel('正常（锁定中）', 'warn') : stateLabel('正常', 'ok')}</td>
         <td>${user.lastLoginAt ? when(user.lastLoginAt) : '—'}</td>
         <td>
           <button type="button" class="link" data-toggle-user="${esc(user.id)}" data-status="${user.status === 'disabled' ? 'active' : 'disabled'}">${user.status === 'disabled' ? '启用' : '停用'}</button>
