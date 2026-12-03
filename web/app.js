@@ -203,6 +203,8 @@ const state = {
   assetPageSize: 20,
   assetSelected: new Set(),
   assetBulkBusy: false,
+  assetDetailName: '',
+  assetDetailReturn: null,
   credentials: [],
   tools: [],
   toolPolicies: [],
@@ -1832,6 +1834,142 @@ function probePill(asset) {
   return `<span class="pill" title="${esc(probe.error || '')}">未知</span>`
 }
 
+function detailValue(value) {
+  return value === undefined || value === null || String(value).trim() === ''
+    ? '<span class="muted">-</span>'
+    : esc(String(value))
+}
+
+function detailRow(label, value) {
+  return `<dt>${esc(label)}</dt><dd>${detailValue(value)}</dd>`
+}
+
+/** 资产详情抽屉内容：只读字段，凭证密码/私钥永远不渲染。 */
+function assetDetailHtml(asset) {
+  const probe = state.probes[asset.name]
+  const paths = Array.isArray(asset.sshReadPaths) ? asset.sshReadPaths : []
+  const probeRows = []
+  if (probe?.target) probeRows.push(detailRow('检测目标', probe.target))
+  if (probe?.latencyMs !== undefined) probeRows.push(detailRow('连接耗时', `${probe.latencyMs} ms`))
+  if (probe?.checkedAt) {
+    probeRows.push(detailRow('最近检测', new Date(probe.checkedAt).toLocaleString('zh-CN', { hour12: false })))
+  }
+  if (probe?.error) probeRows.push(`<dt>失败原因</dt><dd class="detail-error">${esc(probe.error)}</dd>`)
+  if (probe?.blockedReason) probeRows.push(`<dt>未检测原因</dt><dd>${esc(probe.blockedReason)}</dd>`)
+  const pathsHtml = paths.length
+    ? `<ul class="detail-paths">${paths.map((item) => `<li><code>${esc(item)}</code></li>`).join('')}</ul>`
+    : '<span class="muted">未开放（文件读取需管理员配置路径，其它命令走 ssh.exec 审批）</span>'
+  return `
+    <div class="detail-hero">
+      <div>
+        <h3>${esc(asset.name)}</h3>
+        <p>${esc(asset.env || '未标环境')} · ${esc(asset.tier || '未定级')}${asset.owner ? ` · ${esc(asset.owner)}` : ''}</p>
+      </div>
+      <div class="detail-hero-status">${probePill(asset)}</div>
+    </div>
+    <section class="detail-section">
+      <h4>基本信息</h4>
+      <dl class="detail-desc">
+        ${detailRow('主机', asset.host)}
+        ${detailRow('IP', asset.ip)}
+        ${detailRow('负责人', asset.owner)}
+        ${detailRow('等级', asset.tier)}
+        ${detailRow('环境', asset.env)}
+        ${detailRow('仓库', asset.repo)}
+        ${asset.note ? `<dt>备注</dt><dd class="detail-note">${esc(asset.note)}</dd>` : ''}
+      </dl>
+    </section>
+    <section class="detail-section">
+      <h4>SSH 连接</h4>
+      <dl class="detail-desc">
+        ${detailRow('SSH 用户', asset.sshUser)}
+        ${detailRow('端口', asset.sshPort || (asset.sshUser ? 22 : ''))}
+        ${detailRow('凭证', credentialLabel(asset))}
+        ${detailRow('跳板机', asset.sshJumpAsset)}
+        ${asset.sshHostKeyFingerprint
+          ? `<dt>主机密钥</dt><dd class="detail-mono">${esc(asset.sshHostKeyFingerprint)}</dd>`
+          : '<dt>主机密钥</dt><dd class="detail-warn">未信任，SSH 连接会被拒绝</dd>'}
+        <dt>可读路径</dt><dd>${pathsHtml}</dd>
+      </dl>
+    </section>
+    <section class="detail-section">
+      <h4>连接状态</h4>
+      ${probeRows.length
+        ? `<dl class="detail-desc">${probeRows.join('')}</dl>`
+        : '<p class="detail-empty">后台还没有这台资产的连接测试结果。</p>'}
+    </section>
+  `
+}
+
+function paintAssetDetail(force = false) {
+  const drawer = $('#asset-drawer')
+  if (!drawer || drawer.hidden) return
+  const asset = state.assets.find((item) => item.name === state.assetDetailName)
+  if (!asset) {
+    closeAssetDrawer()
+    return
+  }
+  const body = $('#asset-drawer-body')
+  if (!body) return
+  const signature = [
+    JSON.stringify(asset),
+    JSON.stringify(state.probes[asset.name] || null),
+    state.credentials.map((item) => `${item.id}:${item.name}:${item.type}`).join('|'),
+  ].join('::')
+  if (!force && body.dataset.signature === signature) return
+  const scrollTop = body.scrollTop
+  body.innerHTML = assetDetailHtml(asset)
+  body.dataset.signature = signature
+  body.scrollTop = scrollTop
+}
+
+function openAssetDrawer(name, trigger) {
+  const asset = state.assets.find((item) => item.name === name)
+  const drawer = $('#asset-drawer')
+  if (!asset || !drawer) return
+  state.assetDetailName = asset.name
+  state.assetDetailReturn = trigger || null
+  drawer.hidden = false
+  document.body.style.overflow = 'hidden'
+  const foot = $('#asset-drawer-foot')
+  if (foot) {
+    foot.innerHTML = `
+      <span class="drawer-foot-hint">只读详情，凭证内容不会显示</span>
+      <div class="drawer-foot-actions">
+        <button type="button" class="ghost" data-drawer-close>关闭</button>
+        ${canSubmit(actor()) ? `<button type="button" class="primary" data-drawer-edit="${esc(asset.name)}">编辑资产</button>` : ''}
+      </div>
+    `
+  }
+  paintAssetDetail(true)
+  drawer.querySelector('.drawer-head .modal-close')?.focus()
+}
+
+function closeAssetDrawer(restoreFocus = true) {
+  const drawer = $('#asset-drawer')
+  if (!drawer || drawer.hidden) return
+  const back = state.assetDetailReturn
+  const name = state.assetDetailName
+  drawer.hidden = true
+  state.assetDetailName = ''
+  state.assetDetailReturn = null
+  document.body.style.overflow = ''
+  const body = $('#asset-drawer-body')
+  if (body) {
+    body.innerHTML = ''
+    delete body.dataset.signature
+  }
+  const foot = $('#asset-drawer-foot')
+  if (foot) foot.innerHTML = ''
+  if (restoreFocus) {
+    // 轮询会重建表格行，原来的按钮可能已脱离文档，按资产名找回当前行。
+    const target = back?.isConnected
+      ? back
+      : [...document.querySelectorAll('[data-asset-detail]')].find((item) => item.dataset.assetDetail === name)
+    target?.focus()
+  }
+}
+
 function renderBulkCredentialOptions() {
   const select = $('#asset-bulk-credential')
   if (!select) return
@@ -1876,7 +2014,7 @@ function renderAssetTable() {
   const rows = pageAssets.length ? pageAssets.map((asset) => `
     <tr>
       <td class="check-cell"><input type="checkbox" data-select-asset="${esc(asset.name)}" ${state.assetSelected.has(asset.name) ? 'checked' : ''} aria-label="选择 ${esc(asset.name)}" /></td>
-      <td><strong>${esc(asset.name)}</strong></td>
+      <td><button type="button" class="link asset-name" data-asset-detail="${esc(asset.name)}" title="查看资产详情">${esc(asset.name)}</button></td>
       <td>${esc([asset.host, asset.ip].filter(Boolean).join(' / ') || '-')}</td>
       <td>${esc(sshSummary(asset))}</td>
       <td>${esc(credentialLabel(asset))}</td>
@@ -1905,6 +2043,7 @@ function renderAssetTable() {
     credentialsSignature,
   ].join('::')
   paint('#asset-table', key || 'empty', rows)
+  paintAssetDetail()
   const meta = $('#asset-list-meta')
   if (meta) {
     meta.textContent = filtered.length === all.length
@@ -2554,6 +2693,7 @@ function clearTransientFeedback() {
     node.textContent = ''
   }
   clearToasts()
+  closeAssetDrawer(false)
   showError('')
 }
 
@@ -3373,6 +3513,11 @@ async function runAssetBulk(action) {
 }
 
 async function onAssetAction(event) {
+  const detail = event.target.closest('[data-asset-detail]')
+  if (detail) {
+    openAssetDrawer(detail.dataset.assetDetail, detail)
+    return
+  }
   const check = event.target.closest('[data-check-hostkey]')
   if (check) {
     const name = check.dataset.checkHostkey
@@ -3444,6 +3589,20 @@ async function onAssetAction(event) {
 
 $('#asset-list').addEventListener('click', onAssetAction)
 $('#asset-table').addEventListener('click', onAssetAction)
+
+$('#asset-drawer')?.addEventListener('click', async (event) => {
+  if (event.target.closest('[data-drawer-close]')) {
+    closeAssetDrawer()
+    return
+  }
+  const edit = event.target.closest('[data-drawer-edit]')
+  if (!edit) return
+  const asset = state.assets.find((item) => item.name === edit.dataset.drawerEdit)
+  if (!asset) return
+  closeAssetDrawer(false)
+  if (state.view !== 'asset-manage') await switchView('asset-manage')
+  fillAssetForm(asset)
+})
 
 $('#asset-search').addEventListener('input', (event) => {
   state.assetQuery = event.target.value
@@ -4453,7 +4612,13 @@ resetModal?.addEventListener('click', (event) => {
 })
 
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && resetModal && !resetModal.hidden) closeResetPassword()
+  if (event.key !== 'Escape') return
+  if (resetModal && !resetModal.hidden) {
+    closeResetPassword()
+    return
+  }
+  const drawer = $('#asset-drawer')
+  if (drawer && !drawer.hidden) closeAssetDrawer()
 })
 
 $('#login-lock-table')?.addEventListener('click', async (event) => {
