@@ -368,7 +368,11 @@ async function createMySqlStore(config: Record<string, unknown>): Promise<Store>
   const user = process.env.AIOPS_DB_USER ?? text(database.user, 'database.user')
   const password = process.env.AIOPS_DB_PASSWORD ?? text(database.password, 'database.password')
   const name = process.env.AIOPS_DB_NAME ?? text(database.database, 'database.database')
-  const store = new MySqlStore({ host, port, user, password, database: name })
+  const connectionLimit = Number(process.env.AIOPS_DB_POOL_SIZE ?? 20)
+  if (!Number.isInteger(connectionLimit) || connectionLimit < 1) throw new Error('AIOPS_DB_POOL_SIZE 必须是正整数')
+  const queueLimit = Number(process.env.AIOPS_DB_QUEUE_LIMIT ?? 100)
+  if (!Number.isInteger(queueLimit) || queueLimit < 0) throw new Error('AIOPS_DB_QUEUE_LIMIT 必须是非负整数')
+  const store = new MySqlStore({ host, port, user, password, database: name, connectionLimit, queueLimit })
   // 容器编排里 MySQL 往往比平台晚就绪；有限重试，超时才退出，避免容器反复重启。
   const timeoutMs = Number(process.env.AIOPS_DB_CONNECT_TIMEOUT_MS ?? 60_000)
   const retryMs = Number(process.env.AIOPS_DB_RETRY_MS ?? 1_000)

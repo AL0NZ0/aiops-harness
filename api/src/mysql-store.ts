@@ -66,6 +66,10 @@ export interface MySqlConfig {
   user: string
   password: string
   database: string
+  /** 单进程连接池上限，默认 20；多副本时要结合 MySQL max_connections 留余量。 */
+  connectionLimit?: number
+  /** 池满后最多排队多少个请求，默认 100；0 表示不限制（过载时会无限等待）。 */
+  queueLimit?: number
 }
 
 type Executor = Pool | PoolConnection
@@ -297,6 +301,12 @@ export class MySqlStore extends MySqlBase implements Store, AuthStore {
   private readonly pool: Pool
 
   constructor(config: MySqlConfig) {
+    const connectionLimit = Number.isInteger(config.connectionLimit) && config.connectionLimit! > 0
+      ? config.connectionLimit!
+      : 20
+    const queueLimit = Number.isInteger(config.queueLimit) && config.queueLimit! >= 0
+      ? config.queueLimit!
+      : 100
     const pool = createPool({
       host: config.host,
       port: config.port,
@@ -305,8 +315,8 @@ export class MySqlStore extends MySqlBase implements Store, AuthStore {
       database: config.database,
       charset: 'utf8mb4',
       waitForConnections: true,
-      connectionLimit: 10,
-      queueLimit: 0,
+      connectionLimit,
+      queueLimit,
       connectTimeout: 5_000,
       timezone: 'Z',
     })
@@ -530,6 +540,16 @@ export class MySqlStore extends MySqlBase implements Store, AuthStore {
           run: async () => {
             await this.ensureColumn('tasks', 'alert_source_id', 'VARCHAR(64) NULL')
             await this.ensureIndex('tasks', 'idx_tasks_alert_source', '(alert_source_id, created_at)')
+          },
+        },
+        {
+          version: 10,
+          run: async () => {
+            // 审批列表按发起人 + 时间排序；安全事件导出常用 type + 时间过滤。
+            await this.ensureIndex('approvals', 'idx_approvals_requested', '(requested_by, requested_at)')
+            await this.ensureIndex('security_events', 'idx_security_events_type_at', '(type, at)')
+            // 终态任务清理按状态 + updated_at；任务列表仍走已有的状态/创建时间索引。
+            await this.ensureIndex('tasks', 'idx_tasks_status_updated', '(status, updated_at)')
           },
         },
       ]

@@ -16,6 +16,8 @@ services:
       # 容器内统一走 compose 网络；.env 里的本机 MySQL 地址只给宿主机开发用。
       AIOPS_DB_HOST: mysql
       AIOPS_DB_PORT: "3306"
+      AIOPS_DB_POOL_SIZE: "${AIOPS_DB_POOL_SIZE:-20}"
+      AIOPS_DB_QUEUE_LIMIT: "${AIOPS_DB_QUEUE_LIMIT:-100}"
       AIOPS_HOST: 0.0.0.0
       AIOPS_PORT: "8787"
       # 容器里的 127.0.0.1 是容器自己；上游 MCP 在页面里按 host.docker.internal 或服务名添加。

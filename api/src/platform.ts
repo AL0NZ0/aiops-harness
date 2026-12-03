@@ -593,6 +593,11 @@ export class Platform {
   private readonly assetProbes: Map<string, AssetProbeResult>
   /** 一轮探测没跑完时不再叠加，避免 SSH 会话越堆越多。 */
   private assetProbeRunning = false
+  /**
+   * 模型流式输出的当前步骤文本，只放进程内，不逐条落 MySQL。
+   * 每次模型步骤结束时落一条 model.delta；运行中的内容通过 listEvents 合并返回。
+   */
+  private readonly liveDeltas = new Map<string, { text: string; at: string; seq: number }>()
 
   constructor(private readonly options: PlatformOptions) {
     this.actors = new Map(options.actors.map((actor) => [actor.id, actor]))
@@ -1218,11 +1223,28 @@ export class Platform {
 
   async listEvents(actorId: string, taskId: string, after?: string): Promise<TaskEvent[]> {
     await this.getTask(actorId, taskId)
-    const events = await this.store.eventsFor(taskId)
-    if (!after) return events.map((event) => structuredClone(event))
+    const events: TaskEvent[] = (await this.store.eventsFor(taskId)).map((event) => structuredClone(event))
+    const live = this.liveDeltas.get(taskId)
+    const liveEvent: TaskEvent | undefined = live
+      ? {
+          id: `live:${taskId}:${live.seq}`,
+          taskId,
+          type: 'model.delta',
+          at: live.at,
+          data: { text: live.text, live: true },
+        }
+      : undefined
+    // 运行中的模型输出只在内存里，合并到事件末尾返回；步骤结束后会落成正式事件。
+    if (liveEvent) events.push(liveEvent)
+    if (!after) return events
     const index = events.findIndex((event) => event.id === after)
-    if (index < 0) throw new PlatformError('after 对应的事件不存在', 400, 'bad_request')
-    return events.slice(index + 1).map((event) => structuredClone(event))
+    if (index >= 0) return events.slice(index + 1)
+    const livePrefix = `live:${taskId}:`
+    if (liveEvent && after.startsWith(livePrefix)) {
+      const seq = Number(after.slice(livePrefix.length))
+      return Number.isFinite(seq) && live && live.seq > seq ? [liveEvent] : []
+    }
+    throw new PlatformError('after 对应的事件不存在', 400, 'bad_request')
   }
 
   async listAudit(actorId: string, taskId: string): Promise<AuditRecord[]> {
@@ -2973,6 +2995,7 @@ export class Platform {
       if (task.origin === 'alert') void this.notifyAlertResult(task)
     } finally {
       this.controllers.delete(task.id)
+      this.liveDeltas.delete(task.id)
       if (task.origin === 'alert') this.alertActive = Math.max(0, this.alertActive - 1)
     }
   }
@@ -3029,19 +3052,15 @@ export class Platform {
     const usage: TaskUsage = { calls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 }
     const priced = resolved.inputCostPer1M !== undefined && resolved.outputCostPer1M !== undefined
     let cost = 0
-    let deltaBuffer = ''
+    let streamText = ''
     let deltaChain: Promise<void> = Promise.resolve()
     let lastDeltaAt = Date.now()
     const flushDelta = () => {
-      if (!deltaBuffer) return
-      const text = deltaBuffer
-      deltaBuffer = ''
-      deltaChain = deltaChain
-        .then(() => this.emitEventOnly(task, 'model.delta', { text }))
-        .catch(() => undefined)
+      if (!streamText) return
+      this.updateLiveDelta(task, streamText)
     }
     const onDelta = (text: string) => {
-      deltaBuffer += text
+      streamText += text
       if (Date.now() - lastDeltaAt >= 500) {
         lastDeltaAt = Date.now()
         flushDelta()
@@ -3059,6 +3078,8 @@ export class Platform {
       if (halted(task, signal)) return ''
       flushDelta()
       await deltaChain
+      await this.persistLiveDelta(task)
+      streamText = ''
       const toolCalls = completion.toolCalls
       lastContent = completion.content.trim()
       usage.calls += 1
@@ -3342,6 +3363,25 @@ export class Platform {
 
   private async emit(task: Task, type: string, data: unknown): Promise<void> {
     await this.emitWith(this.store, task, type, data)
+  }
+
+  /** 更新当前步骤的实时文本；只改内存，不写 MySQL。 */
+  private updateLiveDelta(task: Task, text: string): void {
+    if (!text) return
+    const previous = this.liveDeltas.get(task.id)
+    this.liveDeltas.set(task.id, {
+      text,
+      at: new Date().toISOString(),
+      seq: (previous?.seq ?? 0) + 1,
+    })
+  }
+
+  /** 步骤结束：把该步骤的完整文本落一条事件，然后清掉内存里的实时片段。 */
+  private async persistLiveDelta(task: Task): Promise<void> {
+    const live = this.liveDeltas.get(task.id)
+    this.liveDeltas.delete(task.id)
+    if (!live?.text) return
+    await this.emitEventOnly(task, 'model.delta', { text: live.text })
   }
 
   /** 高频事件（流式增量）只写事件，不反复保存任务。 */

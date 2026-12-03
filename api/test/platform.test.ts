@@ -1222,6 +1222,46 @@ test('配置模型后平台任务走模型循环，工具结果回填给模型',
   }
 })
 
+test('模型流式输出按步骤合并成一条 model.delta，不再逐段落库', async () => {
+  const model: ChatModel = {
+    async complete(input) {
+      input.onDelta?.('第一段')
+      input.onDelta?.('第二段')
+      return { content: '第一段第二段', toolCalls: [] }
+    },
+  }
+  const ctx = await boot({ model })
+  try {
+    const created = await api(ctx.base, 'alice', 'POST', '/api/tasks', { prompt: '流式输出测试' })
+    const task = await ctx.platform.waitUntil(created.body.task.id, (item) => item.status === 'succeeded', 5000)
+    const events = (await api(ctx.base, 'alice', 'GET', `/api/tasks/${task.id}/events`)).body.events
+    const deltas = events.filter((event: { type: string }) => event.type === 'model.delta')
+    assert.equal(deltas.length, 1)
+    assert.equal(deltas[0].data.text, '第一段第二段')
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('GET JSON 响应带 ETag，未变化时返回 304', async () => {
+  const ctx = await boot()
+  try {
+    const path = '/api/tasks?limit=20'
+    const first = await fetch(`${ctx.base}${path}`, { headers: { 'x-actor-id': 'alice' } })
+    assert.equal(first.status, 200)
+    const etag = first.headers.get('etag')
+    assert.ok(etag)
+    await first.json()
+    const second = await fetch(`${ctx.base}${path}`, {
+      headers: { 'x-actor-id': 'alice', 'if-none-match': etag },
+    })
+    assert.equal(second.status, 304)
+    assert.equal(await second.text(), '')
+  } finally {
+    await ctx.close()
+  }
+})
+
 test('模型任务的变更也等审批，通过后继续同一条循环', async () => {
   const model = scriptedModel(
     {

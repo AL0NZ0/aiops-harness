@@ -67,6 +67,11 @@ spec:
                 secretKeyRef: { name: mysql-secrets, key: MYSQL_PASSWORD }
             - name: AIOPS_DB_CONNECT_TIMEOUT_MS
               value: "60000"
+            # 单进程连接池和排队上限；扩副本时按「副本数 × 池大小」核对 MySQL max_connections。
+            - name: AIOPS_DB_POOL_SIZE
+              value: "20"
+            - name: AIOPS_DB_QUEUE_LIMIT
+              value: "100"
           ports:
             - name: http
               containerPort: 8787

@@ -503,11 +503,18 @@ function findApproval(id) {
   return state.approvals.find((item) => item.id === id) || state.taskApprovals.find((item) => item.id === id)
 }
 
+// GET 响应按「身份 + 路径」缓存 ETag，轮询时带 If-None-Match，未变化直接复用上次数据。
+const responseCache = new Map()
+const RESPONSE_CACHE_LIMIT = 300
+
 async function api(method, pathname, body) {
+  const cacheKey = method === 'GET' ? `${state.me?.id || state.actorId}:${pathname}` : ''
+  const cached = cacheKey ? responseCache.get(cacheKey) : undefined
   const headers = {
     ...(state.authMethod ? {} : { 'x-actor-id': state.actorId }),
     ...(state.csrfToken && method !== 'GET' ? { 'x-csrf-token': state.csrfToken } : {}),
     ...(body ? { 'content-type': 'application/json' } : {}),
+    ...(cached ? { 'if-none-match': cached.etag } : {}),
   }
   const response = await fetch(pathname, {
     method,
@@ -519,6 +526,7 @@ async function api(method, pathname, body) {
     redirectToLogin()
     throw new Error('登录已过期')
   }
+  if (response.status === 304 && cached) return cached.data
   const data = await response.json().catch(() => ({}))
   if (!response.ok) {
     const error = new Error(data.error?.message || `请求失败 ${response.status}`)
@@ -533,6 +541,16 @@ async function api(method, pathname, body) {
       if (state.view !== 'settings') void switchView('settings')
     }
     throw error
+  }
+  if (method === 'GET' && cacheKey) {
+    const etag = response.headers.get('etag')
+    if (etag) {
+      responseCache.set(cacheKey, { etag, data })
+      if (responseCache.size > RESPONSE_CACHE_LIMIT) {
+        const oldest = responseCache.keys().next().value
+        if (oldest) responseCache.delete(oldest)
+      }
+    }
   }
   return data
 }
@@ -5150,6 +5168,31 @@ async function loadSession() {
   if (logoutButton) logoutButton.hidden = false
 }
 
+let pollTimer
+/**
+ * 轮询间隔按页面和任务状态自适应：隐藏标签页不访问接口，运行中的任务详情保持较快刷新，
+ * 其余列表页降到 5 秒，避免 500 人在线时把轮询变成主要 QPS。
+ */
+function pollDelay() {
+  if (document.visibilityState === 'hidden') return 15000
+  if (state.view === 'overview') return 4000
+  if (state.view === 'approvals') return 3000
+  if (state.view === 'tasks' && state.task && ['queued', 'running', 'awaiting_approval'].includes(state.task.status)) {
+    return 1500
+  }
+  return 5000
+}
+
+function schedulePoll() {
+  window.clearTimeout(pollTimer)
+  pollTimer = window.setTimeout(async () => {
+    if (document.visibilityState !== 'hidden' && Date.now() >= (state.pollPausedUntil || 0)) {
+      await refresh()
+    }
+    schedulePoll()
+  }, pollDelay())
+}
+
 async function boot() {
   const health = await fetch('/health').then((item) => item.json()).catch(() => ({}))
   state.features = health.features || {}
@@ -5175,10 +5218,12 @@ async function boot() {
     await refresh()
   }
   window.addEventListener('hashchange', () => { void applyHashRoute() })
-  window.setInterval(() => {
-    if (Date.now() < (state.pollPausedUntil || 0)) return
-    void refresh()
-  }, 1200)
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return
+    void refresh({ force: true })
+    schedulePoll()
+  })
+  schedulePoll()
 }
 
 void boot()

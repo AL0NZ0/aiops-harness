@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto'
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { isIP } from 'node:net'
@@ -1924,6 +1924,19 @@ function stringField(body: Record<string, unknown>, key: string): string | undef
   return value
 }
 
+function etagOf(body: Buffer | string): string {
+  return `"${createHash('sha1').update(body).digest('base64url')}"`
+}
+
+function notModified(req: IncomingMessage, etag: string): boolean {
+  const raw = req.headers['if-none-match']
+  if (!raw) return false
+  return raw.split(',').some((item) => {
+    const value = item.trim()
+    return value === '*' || value === etag || value === `W/${etag}`
+  })
+}
+
 async function sendPage(res: ServerResponse, filename: string): Promise<void> {
   const file = path.resolve(WEB_ROOT, filename)
   if (!file.startsWith(`${WEB_ROOT}${path.sep}`)) throw new PlatformError('没有这个页面', 404, 'not_found')
@@ -1935,13 +1948,31 @@ async function sendPage(res: ServerResponse, filename: string): Promise<void> {
       : filename.endsWith('.png')
         ? 'image/png'
         : 'text/html; charset=utf-8'
-  res.writeHead(200, { 'content-type': type, 'cache-control': 'no-cache' })
+  const etag = etagOf(body)
+  if (notModified(res.req, etag)) {
+    res.writeHead(304, { etag, 'cache-control': 'no-cache' })
+    res.end()
+    return
+  }
+  res.writeHead(200, { 'content-type': type, 'cache-control': 'no-cache', etag })
   res.end(body)
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body)
+  const etag = etagOf(payload)
+  if (res.req.method === 'GET' && status === 200) {
+    res.setHeader('etag', etag)
+    res.setHeader('cache-control', 'private, no-cache')
+    res.setHeader('vary', 'Cookie, Authorization')
+    if (notModified(res.req, etag)) {
+      res.writeHead(304, { etag, 'cache-control': 'private, no-cache', vary: 'Cookie, Authorization' })
+      res.end()
+      return
+    }
+  }
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
-  res.end(JSON.stringify(body))
+  res.end(payload)
 }
 
 function alertToken(req: IncomingMessage): string {
