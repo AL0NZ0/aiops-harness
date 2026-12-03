@@ -572,6 +572,50 @@ textarea:focus, input:focus, select:focus {
 }
 .owner-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
 .owner-option { padding: 8px 10px; font-size: 13px; }
+/* 原生 select 的自绘外壳：原生元素保留为表单值，只替换展开层。 */
+.select-picker { position: relative; min-width: 0; }
+.select-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  padding: 5px 9px 5px 11px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: #fff;
+  color: var(--ink);
+  font-size: 13px;
+  text-align: left;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.select-trigger:hover { border-color: var(--accent); }
+.select-trigger:focus-visible,
+.select-trigger[aria-expanded="true"] {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(22, 119, 255, 0.12);
+}
+.select-trigger:disabled { background: var(--bg); color: var(--muted); cursor: not-allowed; }
+.select-trigger.placeholder .select-value { color: var(--muted); }
+.select-value { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.select-caret {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.15s;
+}
+.select-trigger[aria-expanded="true"] .select-caret { transform: rotate(180deg); }
+.select-menu { max-height: 220px; }
+.select-option { padding: 8px 10px; font-size: 13px; }
+.select-option.selected { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.asset-bulk .select-picker { flex: none; width: 180px; }
 .jump-menu {
   position: absolute;
   z-index: 40;

@@ -1991,11 +1991,15 @@ function renderAssetBulk() {
   const label = $('#asset-selected-count')
   if (label) label.textContent = count ? `已选 ${count} 个资产` : ''
   bar.hidden = count === 0
-  if (!count) return
+  if (!count) {
+    bulkCredentialPicker?.close()
+    return
+  }
   renderBulkCredentialOptions()
   bar.querySelectorAll('button').forEach((button) => { button.disabled = state.assetBulkBusy })
   const select = $('#asset-bulk-credential')
   if (select) select.disabled = state.assetBulkBusy
+  bulkCredentialPicker?.sync()
 }
 
 function renderAssetPager(total) {
@@ -2155,6 +2159,148 @@ function setupAssetJumpPicker(inputSelector, menuSelector) {
 }
 
 let assetOwnerPicker = null
+let assetCredentialPicker = null
+let bulkCredentialPicker = null
+let credentialTypePicker = null
+
+/**
+ * 原生 select 的自绘外壳：select 仍是表单值的唯一来源，
+ * 只把展开后的系统菜单换成平台风格列表；option 重建后自动同步。
+ */
+function setupSelectPicker(id) {
+  const select = document.getElementById(id)
+  if (!select || !select.parentElement) return null
+  const wrapper = document.createElement('div')
+  wrapper.className = 'select-picker'
+  select.parentElement.insertBefore(wrapper, select)
+  wrapper.appendChild(select)
+  select.hidden = true
+
+  const trigger = document.createElement('button')
+  trigger.type = 'button'
+  trigger.className = 'select-trigger'
+  trigger.setAttribute('aria-haspopup', 'listbox')
+  trigger.setAttribute('aria-expanded', 'false')
+  const ariaLabel = select.getAttribute('aria-label')
+  if (ariaLabel) trigger.setAttribute('aria-label', ariaLabel)
+  trigger.innerHTML = '<span class="select-value"></span><svg class="select-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>'
+
+  const menu = document.createElement('div')
+  menu.className = 'jump-menu select-menu'
+  menu.setAttribute('role', 'listbox')
+  menu.hidden = true
+  wrapper.append(trigger, menu)
+
+  const picker = {}
+  const close = () => {
+    if (menu.hidden) return
+    menu.hidden = true
+    menu.innerHTML = ''
+    trigger.setAttribute('aria-expanded', 'false')
+  }
+  const render = () => {
+    const items = [...select.options]
+    if (!items.length) {
+      close()
+      return
+    }
+    menu.innerHTML = items.map((option, index) => `
+      <button type="button" class="jump-option select-option${index === select.selectedIndex ? ' selected' : ''}" role="option" aria-selected="${index === select.selectedIndex}" data-select-index="${index}">${esc(option.textContent)}</button>
+    `).join('')
+    menu.hidden = false
+    trigger.setAttribute('aria-expanded', 'true')
+  }
+  const sync = () => {
+    const option = select.options[select.selectedIndex]
+    trigger.querySelector('.select-value').textContent = option ? option.textContent : ''
+    trigger.title = option ? option.textContent : ''
+    trigger.disabled = select.disabled
+    trigger.classList.toggle('placeholder', !select.value)
+    if (!menu.hidden) render()
+  }
+  const open = () => {
+    if (select.disabled) return
+    if (!menu.hidden) {
+      close()
+      return
+    }
+    render()
+    const current = menu.querySelector('.select-option.selected') || menu.querySelector('.select-option')
+    current?.focus()
+  }
+  const pick = (index) => {
+    if (select.selectedIndex !== index) {
+      select.selectedIndex = index
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+    sync()
+    close()
+    trigger.focus()
+  }
+
+  trigger.addEventListener('click', open)
+  trigger.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !menu.hidden) {
+      // 只关候选列表，不要冒泡到 document 把整个弹窗也关掉。
+      event.preventDefault()
+      event.stopPropagation()
+      close()
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      if (menu.hidden) render()
+      const current = menu.querySelector('.select-option.selected') || menu.querySelector('.select-option')
+      current?.focus()
+    }
+  })
+  menu.addEventListener('click', (event) => {
+    const option = event.target.closest('[data-select-index]')
+    if (option) pick(Number(option.dataset.selectIndex))
+  })
+  menu.addEventListener('keydown', (event) => {
+    const option = event.target.closest('[data-select-index]')
+    if (!option) return
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      close()
+      trigger.focus()
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      ;(option.nextElementSibling || option).focus()
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      ;(option.previousElementSibling || option).focus()
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      menu.querySelector('.select-option')?.focus()
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      menu.lastElementChild?.focus()
+    } else if (event.key === 'Enter') {
+      event.preventDefault()
+      pick(Number(option.dataset.selectIndex))
+    }
+  })
+  wrapper.addEventListener('focusout', (event) => {
+    if (!wrapper.contains(event.relatedTarget)) close()
+  })
+  document.addEventListener('click', (event) => {
+    if (!wrapper.contains(event.target)) close()
+  })
+  select.addEventListener('change', sync)
+  // option 由轮询重建（凭证列表），disabled 由批量操作切换，都靠观察器兜底同步。
+  new MutationObserver(sync).observe(select, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['disabled'],
+  })
+  sync()
+
+  picker.sync = sync
+  picker.close = close
+  return picker
+}
 
 /** 资产负责人：可筛选平台用户，也允许直接输入任意名称；下拉样式与平台一致。 */
 function setupAssetOwnerPicker() {
@@ -2320,6 +2466,7 @@ function fillAssetForm(asset) {
     note: asset.note || '',
   }
   for (const [name, value] of Object.entries(values)) form.elements.namedItem(name).value = value
+  assetCredentialPicker?.sync()
 }
 
 function setAssetFormError(message) {
@@ -2349,6 +2496,7 @@ function openAssetForm(asset) {
   if (!modal || !form) return
   state.assetEditingName = asset?.name || ''
   clearForm(form)
+  assetCredentialPicker?.sync()
   setAssetFormError('')
   renderCredentialOptions()
   const readPaths = $('#asset-read-paths')
@@ -2384,6 +2532,7 @@ function closeAssetForm(restoreFocus = true) {
   state.assetEditingName = ''
   $('#asset-jump-menu')?.setAttribute('hidden', '')
   assetOwnerPicker?.close()
+  assetCredentialPicker?.close()
   if ($('#asset-drawer')?.hidden !== false) document.body.style.overflow = ''
   if (restoreFocus) {
     const target = name
@@ -2424,6 +2573,7 @@ function setCredentialType() {
   const key = $('[data-credential-key]')
   if (password) password.hidden = type !== 'password'
   if (key) key.hidden = type !== 'key'
+  credentialTypePicker?.sync()
 }
 
 function fillCredentialForm(credential) {
@@ -3452,6 +3602,9 @@ $('#asset-form').addEventListener('submit', async (event) => {
 setupAssetJumpPicker('#asset-jump', '#asset-jump-menu')
 setupAssetJumpPicker('#asset-bulk-jump', '#asset-bulk-jump-menu')
 assetOwnerPicker = setupAssetOwnerPicker()
+assetCredentialPicker = setupSelectPicker('asset-credential')
+bulkCredentialPicker = setupSelectPicker('asset-bulk-credential')
+credentialTypePicker = setupSelectPicker('credential-type')
 
 $('#asset-create')?.addEventListener('click', () => openAssetForm())
 $('#known-hosts-open')?.addEventListener('click', openKnownHosts)
