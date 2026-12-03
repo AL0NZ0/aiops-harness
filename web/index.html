@@ -39,7 +39,6 @@
             </button>
             <div class="subnav" id="asset-subnav" hidden>
               <button type="button" data-view="asset-list">资产列表</button>
-              <button type="button" data-view="asset-manage">资产管理</button>
               <button type="button" data-view="credentials">密码私钥管理</button>
             </div>
           </div>
@@ -281,8 +280,9 @@
           </label>
           <button type="button" class="ghost" id="asset-export">导出 Excel</button>
           <button type="button" class="ghost" id="asset-import-pick">导入 Excel</button>
+          <button type="button" class="ghost" id="known-hosts-open" hidden>导入 known_hosts</button>
           <button type="button" class="ghost" data-goto-view="credentials">管理密码/私钥</button>
-          <button type="button" class="primary" data-goto-view="asset-manage">新增资产</button>
+          <button type="button" class="primary" id="asset-create">新增资产</button>
         </div>
       </div>
       <div id="asset-bulk" class="toolbar asset-bulk" hidden>
@@ -323,58 +323,6 @@
         </table>
       </div>
       <div id="asset-pager" class="pager" hidden></div>
-    </section>
-
-    <section id="view-asset-manage" class="view">
-      <div class="page-head">
-        <h1>资产管理</h1>
-        <p>维护机器信息；SSH 凭证从「密码私钥管理」中选择，一个资产只能用一个凭证</p>
-      </div>
-      <form id="asset-form" class="composer" autocomplete="off">
-        <div class="form-row">
-          <label>名称<input name="name" placeholder="web-01" required /></label>
-          <label>主机<input name="host" /></label>
-          <label>IP<input name="ip" /></label>
-          <label>环境<input name="env" placeholder="prod" /></label>
-          <label>负责人<input name="owner" /></label>
-          <label>等级<input name="tier" placeholder="critical" /></label>
-          <label>仓库<input name="repo" /></label>
-          <label>SSH 端口<input name="sshPort" type="number" min="1" max="65535" placeholder="22" /></label>
-          <label>SSH 用户<input name="sshUser" placeholder="root" /></label>
-          <label>SSH 凭证
-            <select name="sshCredentialId" id="asset-credential">
-              <option value="">不使用凭证</option>
-            </select>
-          </label>
-          <label>跳板机
-            <div class="jump-picker">
-              <input name="sshJumpAsset" id="asset-jump" placeholder="输入资产名筛选，留空表示不用" autocomplete="off" spellcheck="false" />
-              <div id="asset-jump-menu" class="jump-menu" hidden></div>
-            </div>
-          </label>
-        </div>
-        <p class="hint">密码和私钥在「密码私钥管理」创建；这里只选一个凭证，不能同时填写密码和私钥。<button type="button" class="link" data-goto-view="credentials">去创建凭证</button> 修改主机、IP 或 SSH 端口会清除已信任的主机密钥，需要重新校验。跳板机本身也必须是已信任主机密钥的完整资产，最多 4 层。</p>
-        <label id="asset-read-paths" hidden>SSH 只读路径（ssh.logs / ssh.cat / ssh.ls 共用，每行一个绝对路径，仅管理员可改）
-          <textarea name="sshReadPaths" rows="3" placeholder="/var/log/nginx&#10;/opt/app/logs" spellcheck="false"></textarea>
-        </label>
-        <p class="hint">只写在这里的路径可以被 <code>ssh.logs</code> 读取（按文件精确匹配或目录前缀匹配）；留空表示不开放文件日志读取。软链会先解析再校验，真实路径也必须在允许范围内。</p>
-        <label>备注<textarea name="note" rows="2"></textarea></label>
-        <div class="card-actions">
-          <button type="submit" id="asset-submit">保存资产</button>
-          <button type="button" class="ghost" id="asset-reset">清空</button>
-        </div>
-      </form>
-      <details id="known-hosts-panel" class="card" hidden>
-        <summary>导入 known_hosts（管理员）</summary>
-        <p class="hint">粘贴 known_hosts 内容，先预检再应用。只采用唯一匹配且尚未信任的指纹，不会覆盖已信任指纹；哈希主机名、通配符和 @ 标记条目会被跳过。</p>
-        <textarea id="known-hosts-input" rows="5" placeholder="host.example.com ssh-ed25519 AAAA..." spellcheck="false"></textarea>
-        <div class="card-actions">
-          <button type="button" class="ghost" id="known-hosts-dry-run">预检</button>
-          <button type="button" id="known-hosts-apply">应用</button>
-        </div>
-        <div id="known-hosts-notice" class="notice" hidden></div>
-      </details>
-      <div id="asset-list" class="stack wide"></div>
     </section>
 
     <section id="view-credentials" class="view">
@@ -971,6 +919,65 @@
             <button type="submit" id="reset-password-submit">重置密码</button>
           </div>
         </form>
+      </div>
+    </div>
+    <div id="asset-form-modal" class="modal-mask" hidden>
+      <div class="modal asset-form-modal" role="dialog" aria-modal="true" aria-labelledby="asset-form-title">
+        <div class="modal-head">
+          <h2 id="asset-form-title">新增资产</h2>
+          <button type="button" class="modal-close" data-close-asset-form aria-label="关闭">×</button>
+        </div>
+        <form id="asset-form" autocomplete="off" novalidate>
+          <div class="asset-form-grid">
+            <label>名称<input name="name" placeholder="web-01" required /></label>
+            <label>主机<input name="host" placeholder="web-01.example.com" /></label>
+            <label>IP<input name="ip" placeholder="10.0.0.10" /></label>
+            <label>环境<input name="env" placeholder="prod" /></label>
+            <label>负责人<input name="owner" /></label>
+            <label>等级<input name="tier" placeholder="critical" /></label>
+            <label>仓库<input name="repo" /></label>
+            <label>SSH 端口<input name="sshPort" type="number" min="1" max="65535" placeholder="22" /></label>
+            <label>SSH 用户<input name="sshUser" placeholder="root" /></label>
+            <label>SSH 凭证
+              <select name="sshCredentialId" id="asset-credential">
+                <option value="">不使用凭证</option>
+              </select>
+            </label>
+            <label class="asset-form-wide">跳板机
+              <div class="jump-picker">
+                <input name="sshJumpAsset" id="asset-jump" placeholder="输入资产名筛选，留空表示不用" autocomplete="off" spellcheck="false" />
+                <div id="asset-jump-menu" class="jump-menu" hidden></div>
+              </div>
+            </label>
+            <label id="asset-read-paths" class="asset-form-wide" hidden>SSH 只读路径（ssh.logs / ssh.cat / ssh.ls 共用，仅管理员可改）
+              <textarea name="sshReadPaths" rows="3" placeholder="/var/log/nginx&#10;/opt/app/logs" spellcheck="false"></textarea>
+              <span class="hint">每行一个绝对路径，按文件精确匹配或目录前缀匹配；软链会先解析再校验，留空表示不开放文件日志读取。</span>
+            </label>
+            <label class="asset-form-wide">备注<textarea name="note" rows="2"></textarea></label>
+          </div>
+          <p class="hint">密码和私钥在「密码私钥管理」创建，这里只选择凭证引用。<button type="button" class="link" id="asset-form-credentials">去创建凭证</button> 修改主机、IP 或 SSH 端口会清除已信任的主机密钥；跳板机本身也必须是已信任指纹的完整资产，最多 4 层。</p>
+          <p id="asset-form-error" class="modal-error" hidden></p>
+          <div class="modal-actions">
+            <button type="button" class="ghost" data-close-asset-form>取消</button>
+            <button type="submit" id="asset-submit">保存资产</button>
+          </div>
+        </form>
+      </div>
+    </div>
+    <div id="known-hosts-modal" class="modal-mask" hidden>
+      <div class="modal known-hosts-modal" role="dialog" aria-modal="true" aria-labelledby="known-hosts-title">
+        <div class="modal-head">
+          <h2 id="known-hosts-title">导入 known_hosts</h2>
+          <button type="button" class="modal-close" data-close-known-hosts aria-label="关闭">×</button>
+        </div>
+        <p class="hint">粘贴 known_hosts 内容，先预检再应用。只采用唯一匹配且尚未信任的指纹，不会覆盖已信任指纹；哈希主机名、通配符和 @ 标记条目会被跳过。</p>
+        <textarea id="known-hosts-input" rows="8" placeholder="host.example.com ssh-ed25519 AAAA..." spellcheck="false"></textarea>
+        <div id="known-hosts-notice" class="notice" hidden></div>
+        <div class="modal-actions">
+          <button type="button" class="ghost" data-close-known-hosts>关闭</button>
+          <button type="button" class="ghost" id="known-hosts-dry-run">预检</button>
+          <button type="button" id="known-hosts-apply">应用</button>
+        </div>
       </div>
     </div>
     <div id="asset-drawer" class="drawer" hidden>

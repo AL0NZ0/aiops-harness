@@ -109,7 +109,6 @@ const VIEW_LABELS = {
   approvals: '审批',
   knowledge: '知识库',
   'asset-list': '资产列表',
-  'asset-manage': '资产管理',
   credentials: '密码私钥管理',
   tools: '工具',
   skills: '技能',
@@ -123,7 +122,7 @@ const VIEW_LABELS = {
   security: '安全事件',
 }
 
-const ASSET_VIEWS = ['asset-list', 'asset-manage', 'credentials']
+const ASSET_VIEWS = ['asset-list', 'credentials']
 const CAP_VIEWS = ['tools', 'skills', 'mcp', 'model', 'notifications', 'alert-sources']
 const ACCOUNT_VIEWS = ['settings', 'keys', 'users', 'security']
 
@@ -205,6 +204,7 @@ const state = {
   assetBulkBusy: false,
   assetDetailName: '',
   assetDetailReturn: null,
+  assetEditingName: '',
   credentials: [],
   tools: [],
   toolPolicies: [],
@@ -2002,6 +2002,8 @@ function renderAssetPager(total) {
 }
 
 function renderAssetTable() {
+  const knownHosts = $('#known-hosts-open')
+  if (knownHosts) knownHosts.hidden = !isAdmin()
   const all = state.assets
   const existing = new Set(all.map((asset) => asset.name))
   for (const name of [...state.assetSelected]) {
@@ -2102,6 +2104,8 @@ function setupAssetJumpPicker(inputSelector, menuSelector) {
   input.addEventListener('input', () => render())
   input.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
+      // 只关候选列表，不要冒泡到 document 把整个资产弹窗也关掉。
+      event.stopPropagation()
       close()
       return
     }
@@ -2130,6 +2134,7 @@ function setupAssetJumpPicker(inputSelector, menuSelector) {
     if (!option) return
     if (event.key === 'Escape') {
       event.preventDefault()
+      event.stopPropagation()
       input.focus()
       close()
     } else if (event.key === 'ArrowDown') {
@@ -2177,41 +2182,6 @@ function renderCredentials() {
   paint('#credential-list', state.credentials.map((item) => JSON.stringify(item)).join('|') || 'empty', html)
 }
 
-function renderAssets() {
-  const panel = $('#known-hosts-panel')
-  if (panel) panel.hidden = !isAdmin()
-  const readPaths = $('#asset-read-paths')
-  if (readPaths) readPaths.hidden = !isAdmin()
-  const html = state.assets.length ? state.assets.map((asset) => {
-    const host = [asset.host, asset.ip].filter(Boolean).join(' · ') || '未填主机'
-    const ssh = asset.sshUser
-      ? `${asset.sshUser}@${asset.ip || asset.host || '?'}${asset.sshPort ? `:${asset.sshPort}` : ''}`
-      : ''
-    const sshLine = ssh ? `SSH ${ssh}` : 'SSH 未配置'
-    const hostKey = asset.sshHostKeyFingerprint
-      ? `<p class="meta mono">主机密钥 ${esc(asset.sshHostKeyFingerprint)}</p>`
-      : '<p class="meta">主机密钥未信任，SSH 会拒绝连接</p>'
-    return `
-      <article class="card">
-        <div class="meta"><span class="pill read">资产</span> ${esc(asset.env || '未标环境')}</div>
-        <strong>${esc(asset.name)}</strong>
-        <p class="meta">${esc(host)}</p>
-        <p class="meta">${esc(sshLine)} · 凭证 ${esc(credentialLabel(asset))}${asset.sshJumpAsset ? ` · 经跳板机 ${esc(asset.sshJumpAsset)}` : ''}</p>
-        <p>负责人 ${esc(asset.owner || '-')} · 等级 ${esc(asset.tier || '-')}${asset.repo ? ` · ${esc(asset.repo)}` : ''}</p>
-        ${hostKey}
-        ${asset.note ? `<p class="muted">${esc(asset.note)}</p>` : ''}
-        <div class="card-actions">
-          <button type="button" class="ghost" data-edit-asset="${esc(asset.name)}">编辑</button>
-          <button type="button" class="ghost" data-test-ssh="${esc(asset.name)}">测试连接</button>
-          <button type="button" class="ghost" data-check-hostkey="${esc(asset.name)}">校验主机密钥</button>
-          <button type="button" class="danger" data-delete-asset="${esc(asset.name)}">删除</button>
-        </div>
-      </article>
-    `
-  }).join('') : '<p class="empty">还没有资产。上面填一条保存，就会出现在资产列表里。</p>'
-  paint('#asset-list', state.assets.map((asset) => JSON.stringify(asset)).join('|') + ':' + state.credentials.map((item) => JSON.stringify(item)).join('|') || 'empty', html)
-}
-
 function fillDocForm(doc) {
   const form = $('#doc-form')
   const values = {
@@ -2243,7 +2213,79 @@ function fillAssetForm(asset) {
     note: asset.note || '',
   }
   for (const [name, value] of Object.entries(values)) form.elements.namedItem(name).value = value
-  form.elements.namedItem('name').focus()
+}
+
+function setAssetFormError(message) {
+  const node = $('#asset-form-error')
+  if (!node) return
+  node.hidden = !message
+  node.textContent = message || ''
+}
+
+function openAssetForm(asset) {
+  const modal = $('#asset-form-modal')
+  const form = $('#asset-form')
+  if (!modal || !form) return
+  state.assetEditingName = asset?.name || ''
+  clearForm(form)
+  setAssetFormError('')
+  renderCredentialOptions()
+  const readPaths = $('#asset-read-paths')
+  if (readPaths) readPaths.hidden = !isAdmin()
+  const title = $('#asset-form-title')
+  if (title) title.textContent = asset ? '编辑资产' : '新增资产'
+  const nameInput = form.elements.namedItem('name')
+  if (nameInput) {
+    // 资产以名称作为唯一标识，编辑时改名会新增一条而不是重命名。
+    nameInput.readOnly = Boolean(asset)
+    nameInput.title = asset ? '资产名称保存后不可修改' : ''
+  }
+  if (asset) fillAssetForm(asset)
+  modal.hidden = false
+  document.body.style.overflow = 'hidden'
+  // 编辑时名称只读，焦点放在第一个可编辑字段，避免看起来还能改。
+  form.elements.namedItem(asset ? 'host' : 'name')?.focus()
+}
+
+function closeAssetForm(restoreFocus = true) {
+  const modal = $('#asset-form-modal')
+  if (!modal || modal.hidden) return
+  const name = state.assetEditingName
+  modal.hidden = true
+  state.assetEditingName = ''
+  $('#asset-jump-menu')?.setAttribute('hidden', '')
+  if ($('#asset-drawer')?.hidden !== false) document.body.style.overflow = ''
+  if (restoreFocus) {
+    const target = name
+      ? [...document.querySelectorAll('[data-edit-asset]')].find((item) => item.dataset.editAsset === name)
+      : $('#asset-create')
+    target?.focus()
+  }
+}
+
+function openKnownHosts() {
+  const modal = $('#known-hosts-modal')
+  if (!modal || !isAdmin()) return
+  const input = $('#known-hosts-input')
+  const notice = $('#known-hosts-notice')
+  if (input) input.value = ''
+  if (notice) {
+    notice.hidden = true
+    notice.textContent = ''
+  }
+  modal.hidden = false
+  document.body.style.overflow = 'hidden'
+  input?.focus()
+}
+
+function closeKnownHosts(restoreFocus = true) {
+  const modal = $('#known-hosts-modal')
+  if (!modal || modal.hidden) return
+  modal.hidden = true
+  if ($('#asset-form-modal')?.hidden !== false && $('#asset-drawer')?.hidden !== false) {
+    document.body.style.overflow = ''
+  }
+  if (restoreFocus) $('#known-hosts-open')?.focus()
 }
 
 function setCredentialType() {
@@ -2484,7 +2526,6 @@ function render() {
   if (state.view === 'approvals') renderApprovals()
   if (state.view === 'knowledge') renderKnowledge()
   if (state.view === 'asset-list') renderAssetTable()
-  if (state.view === 'asset-manage') renderAssets()
   if (state.view === 'credentials') renderCredentials()
   if (state.view === 'tools') renderTools()
   if (state.view === 'skills') renderSkills()
@@ -2694,6 +2735,8 @@ function clearTransientFeedback() {
   }
   clearToasts()
   closeAssetDrawer(false)
+  closeAssetForm(false)
+  closeKnownHosts(false)
   showError('')
 }
 
@@ -2709,7 +2752,6 @@ function switchView(view) {
   if (view === 'overview') state.overviewAt = 0
   const crumb = $('#crumb-page')
   if (crumb) crumb.textContent = VIEW_LABELS[view] || view
-  if (view === 'asset-manage') clearForm($('#asset-form'))
   if (view === 'credentials') {
     clearForm($('#credential-form'))
     setCredentialType()
@@ -3234,14 +3276,22 @@ $('#asset-form').addEventListener('submit', async (event) => {
     .filter(Boolean)
   const name = String(data.get('name') || '').trim()
   const jumpAsset = String(data.get('sshJumpAsset') || '').trim()
+  if (!name) {
+    setAssetFormError('请填写资产名称')
+    form.elements.namedItem('name')?.focus()
+    return
+  }
   if (jumpAsset && !state.assets.some((asset) => asset.name === jumpAsset)) {
-    showError(`跳板机资产 ${jumpAsset} 不存在，请从候选中选择`)
+    setAssetFormError(`跳板机资产 ${jumpAsset} 不存在，请从候选中选择`)
     return
   }
   if (jumpAsset && jumpAsset === name) {
-    showError('跳板机不能是资产自己')
+    setAssetFormError('跳板机不能是资产自己')
     return
   }
+  const editing = Boolean(state.assetEditingName)
+  const submit = $('#asset-submit')
+  if (submit) submit.disabled = true
   try {
     await api('POST', '/api/assets', {
       name,
@@ -3258,19 +3308,35 @@ $('#asset-form').addEventListener('submit', async (event) => {
       ...(isAdmin() ? { sshReadPaths: readPaths } : {}),
       note: String(data.get('note') || '').trim(),
     })
-    clearForm(form)
-    showError('')
+    setAssetFormError('')
+    closeAssetForm()
+    assetNotice(editing ? '资产已更新。' : '资产已创建。', 'ok')
     await refresh()
   } catch (error) {
-    showError(error.message)
+    setAssetFormError(error.message)
+  } finally {
+    if (submit) submit.disabled = false
   }
 })
 
 setupAssetJumpPicker('#asset-jump', '#asset-jump-menu')
 setupAssetJumpPicker('#asset-bulk-jump', '#asset-bulk-jump-menu')
 
-$('#asset-reset').addEventListener('click', () => {
-  clearForm($('#asset-form'))
+$('#asset-create')?.addEventListener('click', () => openAssetForm())
+$('#known-hosts-open')?.addEventListener('click', openKnownHosts)
+$('#asset-form-credentials')?.addEventListener('click', () => {
+  closeAssetForm(false)
+  void switchView('credentials')
+})
+
+const assetFormModal = $('#asset-form-modal')
+assetFormModal?.addEventListener('click', (event) => {
+  if (event.target === assetFormModal || event.target.closest('[data-close-asset-form]')) closeAssetForm()
+})
+
+const knownHostsModal = $('#known-hosts-modal')
+knownHostsModal?.addEventListener('click', (event) => {
+  if (event.target === knownHostsModal || event.target.closest('[data-close-known-hosts]')) closeKnownHosts()
 })
 
 async function runKnownHostsImport(apply) {
@@ -3303,7 +3369,6 @@ async function runKnownHostsImport(apply) {
     if (apply && result.applied.length) await refresh()
   } catch (error) {
     show(error.message)
-    showError(error.message)
   }
 }
 
@@ -3570,10 +3635,7 @@ async function onAssetAction(event) {
   const edit = event.target.closest('[data-edit-asset]')
   if (edit) {
     const asset = state.assets.find((item) => item.name === edit.dataset.editAsset)
-    if (asset) {
-      if (state.view !== 'asset-manage') await switchView('asset-manage')
-      fillAssetForm(asset)
-    }
+    if (asset) openAssetForm(asset)
     return
   }
   const remove = event.target.closest('[data-delete-asset]')
@@ -3587,10 +3649,9 @@ async function onAssetAction(event) {
   }
 }
 
-$('#asset-list').addEventListener('click', onAssetAction)
 $('#asset-table').addEventListener('click', onAssetAction)
 
-$('#asset-drawer')?.addEventListener('click', async (event) => {
+$('#asset-drawer')?.addEventListener('click', (event) => {
   if (event.target.closest('[data-drawer-close]')) {
     closeAssetDrawer()
     return
@@ -3600,8 +3661,7 @@ $('#asset-drawer')?.addEventListener('click', async (event) => {
   const asset = state.assets.find((item) => item.name === edit.dataset.drawerEdit)
   if (!asset) return
   closeAssetDrawer(false)
-  if (state.view !== 'asset-manage') await switchView('asset-manage')
-  fillAssetForm(asset)
+  openAssetForm(asset)
 })
 
 $('#asset-search').addEventListener('input', (event) => {
@@ -4613,6 +4673,16 @@ resetModal?.addEventListener('click', (event) => {
 
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return
+  const assetForm = $('#asset-form-modal')
+  if (assetForm && !assetForm.hidden) {
+    closeAssetForm()
+    return
+  }
+  const knownHosts = $('#known-hosts-modal')
+  if (knownHosts && !knownHosts.hidden) {
+    closeKnownHosts()
+    return
+  }
   if (resetModal && !resetModal.hidden) {
     closeResetPassword()
     return

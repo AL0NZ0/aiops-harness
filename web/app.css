@@ -747,6 +747,16 @@ input[type="checkbox"] {
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
 .modal-actions button { height: 32px; }
 .modal-error { margin: 0; padding: 8px 10px; border: 1px solid var(--bad); border-left-width: 4px; border-radius: 6px; background: var(--bad-bg); color: #7a0d0d; font-size: 13px; }
+.modal.asset-form-modal { width: min(760px, 100%); }
+.asset-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
+.modal input[readonly] { background: #f7f8fa; color: var(--secondary); }
+.asset-form-wide { grid-column: 1 / -1; }
+.modal.known-hosts-modal { width: min(620px, 100%); }
+.known-hosts-modal textarea { min-height: 160px; }
+.known-hosts-modal .notice, .known-hosts-modal .modal-error { margin-top: 10px; }
+@media (max-width: 640px) {
+  .asset-form-grid { grid-template-columns: 1fr; }
+}
 @keyframes modal-fade { from { opacity: 0; } }
 @keyframes modal-rise { from { opacity: 0; transform: translateY(8px); } }
 
