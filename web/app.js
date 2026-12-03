@@ -591,48 +591,87 @@ function renderActors() {
   syncAccountNav()
 }
 
-function pagerItems(page, pages) {
-  const picks = new Set([1, pages, page - 2, page - 1, page, page + 1, page + 2])
-  const numbers = [...picks].filter((item) => item >= 1 && item <= pages).sort((a, b) => a - b)
-  const items = []
-  let previous = 0
-  for (const number of numbers) {
-    if (previous && number - previous > 1) items.push('…')
-    items.push(number)
-    previous = number
-  }
-  return items
-}
+const PAGER_SIZES = [10, 20, 50, 100]
 
 function renderPager(selector, page, size, total, kind) {
   const node = $(selector)
   if (!node) return
-  const pages = Math.max(1, Math.ceil(total / size))
-  if (total <= size) {
+  const count = Math.max(0, Number(total) || 0)
+  if (!count) {
     node.hidden = true
     node.dataset.paint = ''
     node.innerHTML = ''
     return
   }
   node.hidden = false
+  const pages = Math.max(1, Math.ceil(count / size))
   const current = Math.min(Math.max(1, page), pages)
-  const button = (label, target, options = {}) => {
-    const classes = `ghost pager-btn${options.current ? ' current' : ''}`
-    const aria = options.current ? ' aria-current="page"' : ''
+  const step = (label, target, options = {}) => {
     const disabled = options.disabled ? ' disabled' : ''
-    return `<button type="button" class="${classes}" data-page-kind="${kind}" data-page="${target}"${aria}${disabled}>${label}</button>`
+    const aria = options.aria ? ` aria-label="${options.aria}"` : ''
+    return `<button type="button" class="pager-step" data-page-kind="${kind}" data-page="${target}"${aria}${disabled}>${label}</button>`
   }
-  const numbers = pagerItems(current, pages).map((item) => (item === '…'
-    ? '<span class="pager-gap">…</span>'
-    : button(String(item), item, { current: item === current }))).join('')
-  paint(selector, `${kind}:${current}:${pages}:${total}:${size}`, `
-    ${button('首页', 1, { disabled: current <= 1 })}
-    ${button('上一页', current - 1, { disabled: current <= 1 })}
-    ${numbers}
-    ${button('下一页', current + 1, { disabled: current >= pages })}
-    ${button('末页', pages, { disabled: current >= pages })}
-    <span class="pager-info muted">第 ${current}/${pages} 页 · 共 ${total} 条</span>
+  const options = PAGER_SIZES.map((value) => `<option value="${value}"${value === size ? ' selected' : ''}>${value}</option>`).join('')
+  paint(selector, `${kind}:${current}:${pages}:${count}:${size}`, `
+    <div class="pager-info">
+      <label class="pager-size">每页显示
+        <select data-page-size-kind="${kind}" aria-label="每页显示条数">${options}</select>
+      </label>
+      <span class="pager-total">总数 <strong>${count}</strong></span>
+    </div>
+    <div class="pager-nav">
+      ${step('«', 1, { disabled: current <= 1, aria: '首页' })}
+      ${step('‹ 上一页', current - 1, { disabled: current <= 1 })}
+      <span class="pager-jump">
+        <input class="pager-input" type="number" inputmode="numeric" min="1" max="${pages}" value="${current}" data-page-input-kind="${kind}" aria-label="跳转页码" />
+        <span class="pager-pages">/ ${pages}</span>
+      </span>
+      ${step('下一页 ›', current + 1, { disabled: current >= pages })}
+      ${step('»', pages, { disabled: current >= pages, aria: '末页' })}
+    </div>
   `)
+}
+
+/** 分页控件内的页码输入和每页条数变化，统一在这里换算并回到当前列表。 */
+function pagerChange(event, kind, config) {
+  const sizeSelect = event.target.closest('[data-page-size-kind]')
+  if (sizeSelect && sizeSelect.dataset.pageSizeKind === kind) {
+    config.setSize(Number(sizeSelect.value) || 20)
+    config.setPage(1)
+    config.refresh()
+    return
+  }
+  const input = event.target.closest('[data-page-input-kind]')
+  if (!input || input.dataset.pageInputKind !== kind) return
+  const pages = Math.max(1, Math.ceil(config.getTotal() / config.getSize()))
+  const page = Math.max(1, Math.min(Number(input.value) || 1, pages))
+  input.value = String(page)
+  if (page === config.getPage()) return
+  config.setPage(page)
+  config.refresh()
+}
+
+/** 绑定分页控件：翻页按钮、每页条数和页码输入共用一套换算逻辑。 */
+function bindPagerEvents(selector, kind, config) {
+  const node = $(selector)
+  if (!node) return
+  node.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-page]')
+    if (!button || button.disabled) return
+    const page = Number(button.dataset.page) || 1
+    if (page === config.getPage()) return
+    config.setPage(page)
+    config.refresh()
+  })
+  node.addEventListener('change', (event) => pagerChange(event, kind, config))
+  node.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter') return
+    const input = event.target.closest('[data-page-input-kind]')
+    if (!input || input.dataset.pageInputKind !== kind) return
+    event.preventDefault()
+    pagerChange(event, kind, config)
+    input.blur()
+  })
 }
 
 function overviewKpi({ label, value, sub, tone = '', view = '' }) {
@@ -2680,18 +2719,22 @@ $('#owner-filter').addEventListener('change', (event) => {
   void refresh()
 })
 
-$('#task-pager').addEventListener('click', (event) => {
-  const button = event.target.closest('[data-page]')
-  if (!button || button.disabled) return
-  state.taskPage = Number(button.dataset.page)
-  void refresh()
+bindPagerEvents('#task-pager', 'task', {
+  getPage: () => state.taskPage,
+  setPage: (page) => { state.taskPage = page },
+  getSize: () => state.taskPageSize,
+  setSize: (size) => { state.taskPageSize = size },
+  getTotal: () => state.taskTotal,
+  refresh: () => void refresh({ force: true }),
 })
 
-$('#approval-pager').addEventListener('click', (event) => {
-  const button = event.target.closest('[data-page]')
-  if (!button || button.disabled) return
-  state.approvalPage = Number(button.dataset.page)
-  void refresh()
+bindPagerEvents('#approval-pager', 'approval', {
+  getPage: () => state.approvalPage,
+  setPage: (page) => { state.approvalPage = page },
+  getSize: () => state.approvalPageSize,
+  setSize: (size) => { state.approvalPageSize = size },
+  getTotal: () => state.approvalTotal,
+  refresh: () => void refresh({ force: true }),
 })
 
 $('#task-list').addEventListener('click', (event) => {
@@ -3340,17 +3383,13 @@ $('#asset-search').addEventListener('input', (event) => {
   renderAssetTable()
 })
 
-$('#asset-page-size').addEventListener('change', (event) => {
-  state.assetPageSize = Number(event.target.value) || 20
-  state.assetPage = 1
-  renderAssetTable()
-})
-
-$('#asset-pager').addEventListener('click', (event) => {
-  const button = event.target.closest('[data-page]')
-  if (!button || button.disabled) return
-  state.assetPage = Number(button.dataset.page) || 1
-  renderAssetTable()
+bindPagerEvents('#asset-pager', 'asset', {
+  getPage: () => state.assetPage,
+  setPage: (page) => { state.assetPage = page },
+  getSize: () => state.assetPageSize,
+  setSize: (size) => { state.assetPageSize = size },
+  getTotal: () => visibleAssets().length,
+  refresh: () => renderAssetTable(),
 })
 
 $('#asset-select-all').addEventListener('change', (event) => {
@@ -4092,11 +4131,13 @@ async function loadSecurityEvents() {
   }
 }
 
-$('#security-pager')?.addEventListener('click', (event) => {
-  const button = event.target.closest('[data-page]')
-  if (!button || button.disabled) return
-  state.securityPage = Number(button.dataset.page)
-  void loadSecurityEvents()
+bindPagerEvents('#security-pager', 'security', {
+  getPage: () => state.securityPage,
+  setPage: (page) => { state.securityPage = page },
+  getSize: () => state.securityPageSize,
+  setSize: (size) => { state.securityPageSize = size },
+  getTotal: () => state.securityTotal,
+  refresh: () => void loadSecurityEvents(),
 })
 
 $('#security-refresh')?.addEventListener('click', () => {
