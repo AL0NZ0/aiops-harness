@@ -205,6 +205,7 @@ const state = {
   assetDetailName: '',
   assetDetailReturn: null,
   assetEditingName: '',
+  assetOwners: [],
   credentials: [],
   tools: [],
   toolPolicies: [],
@@ -2153,6 +2154,112 @@ function setupAssetJumpPicker(inputSelector, menuSelector) {
   return picker
 }
 
+let assetOwnerPicker = null
+
+/** 资产负责人：可筛选平台用户，也允许直接输入任意名称；下拉样式与平台一致。 */
+function setupAssetOwnerPicker() {
+  const input = $('#asset-owner')
+  const menu = $('#asset-owner-menu')
+  const toggle = $('#asset-owner-toggle')
+  if (!input || !menu) return null
+  const picker = {}
+  let suppressed = false
+
+  const close = () => {
+    menu.hidden = true
+    menu.innerHTML = ''
+    toggle?.setAttribute('aria-expanded', 'false')
+  }
+  const render = (showAll = false) => {
+    const query = showAll ? '' : input.value.trim().toLowerCase()
+    const matches = state.assetOwners.filter((name) => !query || name.toLowerCase().includes(query))
+    if (!matches.length) {
+      close()
+      return
+    }
+    menu.innerHTML = matches
+      .map((name) => `<button type="button" class="jump-option owner-option" data-owner-pick="${esc(name)}">${esc(name)}</button>`)
+      .join('')
+    menu.hidden = false
+    toggle?.setAttribute('aria-expanded', 'true')
+  }
+  const pick = (name) => {
+    input.value = name
+    suppressed = true
+    close()
+    input.focus()
+    setTimeout(() => { suppressed = false }, 0)
+  }
+
+  input.addEventListener('focus', () => {
+    if (!suppressed) render(true)
+  })
+  input.addEventListener('input', () => render())
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !menu.hidden) {
+      // 只关候选列表，不要冒泡到 document 把整个资产弹窗也关掉。
+      event.preventDefault()
+      event.stopPropagation()
+      close()
+      return
+    }
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      if (menu.hidden) render(true)
+      menu.querySelector('.jump-option')?.focus()
+    } else if (event.key === 'Enter' && !menu.hidden) {
+      // 候选展开时回车只收起列表，避免误提交整个资产表单。
+      event.preventDefault()
+      close()
+    }
+  })
+  input.addEventListener('blur', (event) => {
+    if (!menu.contains(event.relatedTarget) && event.relatedTarget !== toggle) close()
+  })
+  menu.addEventListener('mousedown', (event) => {
+    if (!event.target.closest('[data-owner-pick]')) return
+    // 保持输入框焦点，避免 blur 先把候选列表关掉。
+    event.preventDefault()
+  })
+  menu.addEventListener('click', (event) => {
+    const option = event.target.closest('[data-owner-pick]')
+    if (option) pick(option.dataset.ownerPick)
+  })
+  menu.addEventListener('keydown', (event) => {
+    const option = event.target.closest('[data-owner-pick]')
+    if (!option) return
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      input.focus()
+      close()
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      ;(option.nextElementSibling || option).focus()
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      ;(option.previousElementSibling || option).focus()
+    }
+  })
+  menu.addEventListener('focusout', (event) => {
+    if (!input.contains(event.relatedTarget) && !menu.contains(event.relatedTarget)) close()
+  })
+  toggle?.addEventListener('click', () => {
+    if (menu.hidden) {
+      render(true)
+      input.focus()
+    } else {
+      close()
+    }
+  })
+
+  picker.refresh = () => {
+    if (document.activeElement === input && !suppressed) render()
+  }
+  picker.close = close
+  return picker
+}
+
 function renderCredentialOptions() {
   const select = $('#asset-credential')
   if (!select) return
@@ -2232,8 +2339,8 @@ async function loadAssetOwnerOptions(extra = '') {
     owners = state.actors.map((person) => person.name).filter(Boolean)
   }
   if (extra) owners.push(extra)
-  const list = $('#asset-owner-options')
-  if (list) list.innerHTML = [...new Set(owners)].map((name) => `<option value="${esc(name)}"></option>`).join('')
+  state.assetOwners = [...new Set(owners)]
+  assetOwnerPicker?.refresh()
 }
 
 function openAssetForm(asset) {
@@ -2276,6 +2383,7 @@ function closeAssetForm(restoreFocus = true) {
   modal.hidden = true
   state.assetEditingName = ''
   $('#asset-jump-menu')?.setAttribute('hidden', '')
+  assetOwnerPicker?.close()
   if ($('#asset-drawer')?.hidden !== false) document.body.style.overflow = ''
   if (restoreFocus) {
     const target = name
@@ -3343,6 +3451,7 @@ $('#asset-form').addEventListener('submit', async (event) => {
 
 setupAssetJumpPicker('#asset-jump', '#asset-jump-menu')
 setupAssetJumpPicker('#asset-bulk-jump', '#asset-bulk-jump-menu')
+assetOwnerPicker = setupAssetOwnerPicker()
 
 $('#asset-create')?.addEventListener('click', () => openAssetForm())
 $('#known-hosts-open')?.addEventListener('click', openKnownHosts)

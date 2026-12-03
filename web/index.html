@@ -933,7 +933,15 @@
             <label>主机<input name="host" placeholder="web-01.example.com" /></label>
             <label>IP<input name="ip" placeholder="10.0.0.10" /></label>
             <label>环境<input name="env" placeholder="prod" /></label>
-            <label>负责人<input name="owner" list="asset-owner-options" placeholder="选择平台用户或手动输入" /><datalist id="asset-owner-options"></datalist></label>
+            <label>负责人
+              <div class="owner-picker">
+                <input name="owner" id="asset-owner" placeholder="选择平台用户或手动输入" autocomplete="off" spellcheck="false" />
+                <button type="button" class="owner-toggle" id="asset-owner-toggle" aria-label="选择平台用户" aria-expanded="false">
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+                </button>
+                <div id="asset-owner-menu" class="jump-menu owner-menu" hidden></div>
+              </div>
+            </label>
             <label>等级<input name="tier" placeholder="critical" /></label>
             <label>仓库<input name="repo" /></label>
             <label>SSH 端口<input name="sshPort" type="number" min="1" max="65535" placeholder="22" /></label>

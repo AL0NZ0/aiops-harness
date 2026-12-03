@@ -542,6 +542,36 @@ textarea:focus, input:focus, select:focus {
 
 /* 跳板机候选：资产多时用可筛选列表，代替滚不到底的原生下拉。 */
 .jump-picker { position: relative; }
+/* 负责人候选：可筛选、可自由输入，不使用浏览器原生 datalist 弹层。 */
+.owner-picker { position: relative; }
+.owner-picker input { padding-right: 32px; }
+.owner-toggle {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: calc(var(--radius) - 2px);
+  background: transparent;
+  color: var(--muted);
+}
+.owner-toggle:hover { color: var(--accent); }
+.owner-toggle svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.15s;
+}
+.owner-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.owner-option { padding: 8px 10px; font-size: 13px; }
 .jump-menu {
   position: absolute;
   z-index: 40;
