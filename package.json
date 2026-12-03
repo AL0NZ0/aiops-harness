@@ -1,6 +1,6 @@
 {
   "name": "aiops-harness",
-  "version": "0.3.14",
+  "version": "0.3.15",
   "type": "module",
   "engines": {
     "node": ">=22"

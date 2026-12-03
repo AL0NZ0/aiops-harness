@@ -535,9 +535,18 @@ textarea:focus, input:focus, select:focus {
 .composer-row .number-field { flex: 0 0 220px; }
 .composer-row button[type="submit"] { flex: 0 0 auto; }
 
-/* 通知页：设置项收成一行，Webhook 列表的标题和动作放在同一条工具栏。 */
-.notification-settings { padding: 14px 20px; }
-.notification-settings-line { display: flex; align-items: center; gap: 12px 20px; flex-wrap: wrap; }
+/* 通知页：设置卡带标题和说明，Webhook 列表的标题、数量和动作放在同一条工具栏。 */
+.panel-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.panel-title .meta { margin-top: 0; }
+.notification-settings { padding: 0; }
+.notification-settings .panel-head { padding: 12px 20px; }
+.notification-settings-line {
+  display: flex;
+  align-items: center;
+  gap: 12px 20px;
+  flex-wrap: wrap;
+  padding: 14px 20px;
+}
 .notification-settings .inline {
   align-self: center;
   padding-bottom: 0;
@@ -546,7 +555,6 @@ textarea:focus, input:focus, select:focus {
 }
 .notification-settings .inline input[type="number"] { width: 128px; margin: 0; }
 .notification-settings .field-unit { color: var(--muted); font-size: 12px; }
-.notification-settings-line > button { margin-left: auto; }
 .notification-settings + .notification-toolbar { margin-top: 16px; }
 .notification-toolbar strong { color: var(--ink); font-size: 14px; font-weight: 600; }
 .notification-toolbar .meta { margin-top: 0; }

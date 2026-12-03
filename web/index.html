@@ -528,7 +528,14 @@
         <h1>通知</h1>
         <p>审批、任务失败、MCP 健康和 SSH 主机密钥变化推送到钉钉、企业微信或通用 webhook</p>
       </div>
-      <form id="notification-settings" class="composer notification-settings">
+      <form id="notification-settings" class="card notification-settings">
+        <div class="panel-head">
+          <div class="panel-title">
+            <strong>通知设置</strong>
+            <span class="meta">总开关和同类事件去重间隔，保存后对下面所有渠道生效</span>
+          </div>
+          <button type="button" class="primary" id="notification-settings-save">保存设置</button>
+        </div>
         <div class="notification-settings-line">
           <label class="inline"><input type="checkbox" name="enabled" checked /> 启用通知</label>
           <label class="inline">
@@ -536,12 +543,13 @@
             <input name="minIntervalMs" type="number" min="0" max="3600000" step="1000" value="60000" />
             <span class="field-unit">ms</span>
           </label>
-          <button type="button" class="primary" id="notification-settings-save">保存设置</button>
         </div>
       </form>
       <div class="toolbar notification-toolbar">
-        <strong>Webhook 渠道</strong>
-        <span class="meta" id="notification-count"></span>
+        <div class="panel-title">
+          <strong>Webhook 渠道</strong>
+          <span class="meta" id="notification-count"></span>
+        </div>
         <div class="toolbar-actions">
           <button type="button" class="ghost" id="notification-reload">刷新</button>
           <button type="button" class="primary" id="notification-new">新增 Webhook</button>
