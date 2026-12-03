@@ -551,24 +551,79 @@ function showError(message, source = 'user') {
   if (text && changed) node.scrollIntoView({ behavior: 'smooth', block: 'center' })
 }
 
-/** 页面内提示：error/warn 用醒目底色并自动滚动到视野内，成功和中性提示保持普通样式。 */
-function renderNotice(selector, message, tone = '') {
-  const node = $(selector)
-  if (!node) return
-  const text = message || ''
-  const signature = `${tone}|${text}`
-  const changed = node.dataset.noticeSignature !== signature
-  node.hidden = !text
-  node.className = `notice${tone ? ' ' + tone : ''}`
-  node.textContent = text
-  if (!text) {
-    delete node.dataset.noticeSignature
-    return
+const TOAST_ICONS = {
+  ok: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="8" fill="currentColor"/><path d="M4.3 8.3l2.3 2.3 4.9-5" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  error: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="8" fill="currentColor"/><path d="M5.2 5.2l5.6 5.6M10.8 5.2l-5.6 5.6" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/></svg>',
+  warn: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="8" fill="currentColor"/><path d="M8 4.2v4.4M8 11.5v.2" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg>',
+  info: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="8" fill="currentColor"/><path d="M8 7.2v4.5M8 4.4v.2" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg>',
+  progress: '<span class="toast-spinner" aria-hidden="true"></span>',
+}
+const activeToasts = new Map()
+let toastSeq = 0
+
+function toastStack() {
+  let node = document.getElementById('toast-stack')
+  if (!node) {
+    node = document.createElement('div')
+    node.id = 'toast-stack'
+    node.className = 'toast-stack'
+    node.setAttribute('role', 'status')
+    node.setAttribute('aria-live', 'polite')
+    document.body.appendChild(node)
   }
-  node.dataset.noticeSignature = signature
-  if (changed && (tone === 'error' || tone === 'warn')) {
-    node.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  return node
+}
+
+/**
+ * 顶部居中浮层提示（阿里云 message 风格）。提示挂在视口上，不随页面滚动，
+ * 在列表底部点「测试连接」这类操作也能立刻看到结果；同一 id 的提示原地更新。
+ */
+function toast(message, tone = 'ok', options = {}) {
+  const text = String(message || '')
+  if (!text) return null
+  const id = options.id || `toast-${++toastSeq}`
+  const kind = tone === 'progress' || tone === 'error' || tone === 'warn' || tone === 'info' ? tone : 'ok'
+  let entry = activeToasts.get(id)
+  if (!entry) {
+    const node = document.createElement('div')
+    node.className = 'toast'
+    node.innerHTML = '<span class="toast-icon"></span><span class="toast-text"></span><button type="button" class="toast-close" aria-label="关闭提示">×</button>'
+    node.querySelector('.toast-close').addEventListener('click', () => dismissToast(id))
+    toastStack().appendChild(node)
+    entry = { node, timer: null }
+    activeToasts.set(id, entry)
   }
+  const node = entry.node
+  node.dataset.tone = kind
+  node.setAttribute('role', kind === 'error' || kind === 'warn' ? 'alert' : 'status')
+  node.querySelector('.toast-icon').innerHTML = TOAST_ICONS[kind]
+  node.querySelector('.toast-text').textContent = text
+  clearTimeout(entry.timer)
+  entry.timer = null
+  if (kind !== 'progress') {
+    const base = options.duration ?? (kind === 'error' ? 6000 : kind === 'warn' ? 5000 : 3200)
+    entry.timer = setTimeout(() => dismissToast(id), text.length > 90 ? base + 2000 : base)
+  }
+  return id
+}
+
+function dismissToast(id) {
+  const entry = activeToasts.get(id)
+  if (!entry) return
+  activeToasts.delete(id)
+  clearTimeout(entry.timer)
+  entry.node.classList.add('toast-out')
+  setTimeout(() => entry.node.remove(), 180)
+}
+
+function clearToasts() {
+  for (const id of [...activeToasts.keys()]) dismissToast(id)
+}
+
+/** 一次性页面反馈：状态里只存到被消费为止，避免轮询反复弹同一条提示。 */
+function consumeNotice(message, tone, id) {
+  if (!message) return
+  toast(message, tone || 'ok', { id })
 }
 
 function renderActors() {
@@ -1324,7 +1379,9 @@ function renderMcp() {
     servers.map((item) => JSON.stringify(item)).join('|') + ':' + JSON.stringify(state.mcpHealth) || 'empty',
     rows,
   )
-  renderNotice('#mcp-notice', state.mcpNotice, state.mcpNoticeTone)
+  consumeNotice(state.mcpNotice, state.mcpNoticeTone, 'mcp')
+  state.mcpNotice = ''
+  state.mcpNoticeTone = ''
   const mcpStatus = $('#mcp-status')
   if (mcpStatus) {
     const errors = state.mcpErrors || []
@@ -1372,7 +1429,9 @@ function renderModel() {
     `${JSON.stringify(providers)}:${writable}`,
     rows,
   )
-  renderNotice('#model-notice', state.modelNotice, state.modelNoticeTone)
+  consumeNotice(state.modelNotice, state.modelNoticeTone, 'model')
+  state.modelNotice = ''
+  state.modelNoticeTone = ''
   const newButton = $('#model-new')
   if (newButton) newButton.hidden = !writable
   const form = $('#model-form')
@@ -1491,7 +1550,9 @@ function renderNotifications() {
     `
   }).join('') : '<tr><td colspan="6" class="empty">还没有通知 webhook。审批、任务失败和 MCP 状态变化不会推送。</td></tr>'
   paint('#notification-webhook-table', `${JSON.stringify(webhooks)}:${writable}`, rows)
-  renderNotice('#notification-notice', state.notificationNotice, state.notificationNoticeTone)
+  consumeNotice(state.notificationNotice, state.notificationNoticeTone, 'notification')
+  state.notificationNotice = ''
+  state.notificationNoticeTone = ''
   const newButton = $('#notification-new')
   if (newButton) newButton.hidden = !writable
   const form = $('#notification-form')
@@ -1613,7 +1674,9 @@ function renderAlertSources() {
     `
   }).join('') : '<tr><td colspan="7" class="empty">还没有告警接入源。新增后把回调地址和 Token 配到夜莺或 Alertmanager。</td></tr>'
   paint('#alert-source-table', `${JSON.stringify(state.alertSources)}:${writable}`, rows)
-  renderNotice('#alert-source-notice', state.alertSourceNotice, state.alertSourceNoticeTone)
+  consumeNotice(state.alertSourceNotice, state.alertSourceNoticeTone, 'alert-source')
+  state.alertSourceNotice = ''
+  state.alertSourceNoticeTone = ''
   const token = $('#alert-token')
   if (token) {
     token.hidden = !state.alertSourceToken
@@ -2164,7 +2227,7 @@ document.addEventListener('click', async (event) => {
     state.keyToken = ''
     state.keyTokenLabel = ''
     paintKeyTokens()
-    settingsNotice('token 已从页面清除；如果还没保存，请吊销后重新签发。')
+    settingsNotice('token 已从页面清除；如果还没保存，请吊销后重新签发。', 'warn')
   }
 })
 
@@ -2484,13 +2547,13 @@ function clearTransientFeedback() {
   state.alertSourceNotice = ''
   state.alertSourceNoticeTone = ''
   paintKeyTokens()
-  for (const selector of ['#alert-token', '#asset-notice', '#asset-notice-manage', '#known-hosts-notice']) {
+  for (const selector of ['#alert-token', '#known-hosts-notice']) {
     const node = $(selector)
     if (!node) continue
     node.hidden = true
     node.textContent = ''
   }
-  settingsNotice('')
+  clearToasts()
   showError('')
 }
 
@@ -3111,12 +3174,12 @@ $('#known-hosts-apply')?.addEventListener('click', () => {
 })
 
 function assetNotice(message, tone = '') {
-  const node = state.view === 'asset-manage' ? $('#asset-notice-manage') : $('#asset-notice')
-  if (!node) return
-  node.hidden = !message
-  node.textContent = message || ''
-  node.className = `notice${tone ? ` ${tone}` : ''}`
-  if (message && tone) node.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+  if (!message) {
+    dismissToast('asset')
+    return
+  }
+  // 进度提示原地更新为最终结果，避免批量操作刷出一串提示。
+  toast(message, tone || 'ok', { id: 'asset' })
 }
 
 function setAssetBusy(busy) {
@@ -4108,11 +4171,12 @@ $('#logout')?.addEventListener('click', async () => {
   window.location.replace('/login')
 })
 
-function settingsNotice(message) {
-  const node = $('#settings-notice')
-  if (!node) return
-  node.hidden = !message
-  node.textContent = message || ''
+function settingsNotice(message, tone = 'ok') {
+  if (!message) {
+    dismissToast('settings')
+    return
+  }
+  toast(message, tone, { id: 'settings' })
 }
 
 async function loadSecurityEvents() {
