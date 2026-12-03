@@ -2240,7 +2240,14 @@ function openAssetForm(asset) {
     nameInput.readOnly = Boolean(asset)
     nameInput.title = asset ? '资产名称保存后不可修改' : ''
   }
-  if (asset) fillAssetForm(asset)
+  if (asset) {
+    fillAssetForm(asset)
+  } else {
+    // 新增时给出常用默认值，编辑时一律以已保存内容为准。
+    form.elements.namedItem('env').value = 'prod'
+    form.elements.namedItem('sshUser').value = 'root'
+    form.elements.namedItem('sshPort').value = '22'
+  }
   modal.hidden = false
   document.body.style.overflow = 'hidden'
   // 编辑时名称只读，焦点放在第一个可编辑字段，避免看起来还能改。
