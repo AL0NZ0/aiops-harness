@@ -688,6 +688,7 @@ function renderPager(selector, page, size, total, kind) {
       ${step('»', pages, { disabled: current >= pages, aria: '末页' })}
     </div>
   `)
+  setupSelectPicker(node.querySelector('[data-page-size-kind]'))
 }
 
 /** 分页控件内的页码输入和每页条数变化，统一在这里换算并回到当前列表。 */
@@ -1506,6 +1507,8 @@ function renderTaskModelOptions() {
   modelSelect.value = (selected?.models || []).includes(previousModel) && previousModel !== selected?.defaultModel
     ? previousModel
     : ''
+  taskProviderPicker?.sync()
+  taskModelPicker?.sync()
 }
 
 async function loadModelProviders(force = false) {
@@ -2162,14 +2165,40 @@ let assetOwnerPicker = null
 let assetCredentialPicker = null
 let bulkCredentialPicker = null
 let credentialTypePicker = null
+let taskSkillPicker = null
+let taskProviderPicker = null
+let taskModelPicker = null
+let userRolePicker = null
+
+const selectPickers = new Set()
+let selectPickerOutsideBound = false
+
+/** 所有自绘下拉共用一个 document 监听，分页控件反复重绘也不会累积监听器。 */
+function closeOtherSelectPickers(event) {
+  for (const picker of selectPickers) {
+    if (!picker.wrapper.isConnected) {
+      selectPickers.delete(picker)
+      continue
+    }
+    if (!picker.wrapper.contains(event.target)) picker.close()
+  }
+}
 
 /**
  * 原生 select 的自绘外壳：select 仍是表单值的唯一来源，
  * 只把展开后的系统菜单换成平台风格列表；option 重建后自动同步。
  */
-function setupSelectPicker(id) {
-  const select = document.getElementById(id)
+function setupSelectPicker(target) {
+  const select = typeof target === 'string' ? document.getElementById(target) : target
   if (!select || !select.parentElement) return null
+  if (select._aiopsSelectPicker) return select._aiopsSelectPicker
+  for (const picker of selectPickers) {
+    if (!picker.wrapper.isConnected) selectPickers.delete(picker)
+  }
+  if (!selectPickerOutsideBound) {
+    document.addEventListener('click', closeOtherSelectPickers)
+    selectPickerOutsideBound = true
+  }
   const wrapper = document.createElement('div')
   wrapper.className = 'select-picker'
   select.parentElement.insertBefore(wrapper, select)
@@ -2284,9 +2313,6 @@ function setupSelectPicker(id) {
   wrapper.addEventListener('focusout', (event) => {
     if (!wrapper.contains(event.relatedTarget)) close()
   })
-  document.addEventListener('click', (event) => {
-    if (!wrapper.contains(event.target)) close()
-  })
   select.addEventListener('change', sync)
   // option 由轮询重建（凭证列表），disabled 由批量操作切换，都靠观察器兜底同步。
   new MutationObserver(sync).observe(select, {
@@ -2297,8 +2323,11 @@ function setupSelectPicker(id) {
   })
   sync()
 
+  picker.wrapper = wrapper
   picker.sync = sync
   picker.close = close
+  select._aiopsSelectPicker = picker
+  selectPickers.add(picker)
   return picker
 }
 
@@ -2824,6 +2853,7 @@ async function loadSkillOptions() {
     .map((skill) => `<option value="${esc(skill.name)}">${esc(skill.name)} · ${esc(skill.description)}</option>`)
     .join('')}`
   select.value = current
+  taskSkillPicker?.sync()
 }
 
 async function refresh(options = {}) {
@@ -3605,6 +3635,11 @@ assetOwnerPicker = setupAssetOwnerPicker()
 assetCredentialPicker = setupSelectPicker('asset-credential')
 bulkCredentialPicker = setupSelectPicker('asset-bulk-credential')
 credentialTypePicker = setupSelectPicker('credential-type')
+taskSkillPicker = setupSelectPicker('skill')
+taskProviderPicker = setupSelectPicker('task-provider')
+taskModelPicker = setupSelectPicker('task-model')
+setupSelectPicker('top-k')
+userRolePicker = setupSelectPicker('user-role')
 
 $('#asset-create')?.addEventListener('click', () => openAssetForm())
 $('#known-hosts-open')?.addEventListener('click', openKnownHosts)
@@ -4839,6 +4874,8 @@ $('#user-form')?.addEventListener('submit', async (event) => {
     state.keyTokenLabel = result.token ? (result.key?.name || keyName || '') : ''
     paintKeyTokens()
     clearForm(form)
+    userRolePicker?.sync()
+    updateRoleHint()
     settingsNotice('用户已创建。')
     await refresh()
   } catch (error) {

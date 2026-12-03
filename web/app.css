@@ -616,6 +616,9 @@ textarea:focus, input:focus, select:focus {
 .select-option { padding: 8px 10px; font-size: 13px; }
 .select-option.selected { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .asset-bulk .select-picker { flex: none; width: 180px; }
+.pager-size .select-picker { width: auto; min-width: 62px; }
+.pager-size .select-trigger { height: 30px; padding: 0 9px; }
+.pager-size .select-menu { min-width: 72px; }
 .jump-menu {
   position: absolute;
   z-index: 40;
