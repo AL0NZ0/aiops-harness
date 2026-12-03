@@ -528,21 +528,24 @@
         <h1>通知</h1>
         <p>审批、任务失败、MCP 健康和 SSH 主机密钥变化推送到钉钉、企业微信或通用 webhook</p>
       </div>
-      <form id="notification-settings" class="composer">
-        <div class="composer-row">
+      <form id="notification-settings" class="composer notification-settings">
+        <div class="notification-settings-line">
           <label class="inline"><input type="checkbox" name="enabled" checked /> 启用通知</label>
-          <label class="number-field">
-            同类事件最小间隔（ms）
+          <label class="inline">
+            同类事件最小间隔
             <input name="minIntervalMs" type="number" min="0" max="3600000" step="1000" value="60000" />
+            <span class="field-unit">ms</span>
           </label>
-        </div>
-        <div class="card-actions">
           <button type="button" class="primary" id="notification-settings-save">保存设置</button>
         </div>
       </form>
-      <div class="toolbar">
-        <button type="button" class="primary" id="notification-new">新增 Webhook</button>
-        <button type="button" class="ghost" id="notification-reload">刷新</button>
+      <div class="toolbar notification-toolbar">
+        <strong>Webhook 渠道</strong>
+        <span class="meta" id="notification-count"></span>
+        <div class="toolbar-actions">
+          <button type="button" class="ghost" id="notification-reload">刷新</button>
+          <button type="button" class="primary" id="notification-new">新增 Webhook</button>
+        </div>
       </div>
       <div class="table-wrap">
         <table class="table">
@@ -573,7 +576,7 @@
           </label>
           <label class="skill-field">
             格式
-            <select name="format">
+            <select name="format" id="notification-format">
               <option value="dingtalk">钉钉</option>
               <option value="wecom">企业微信</option>
               <option value="generic">通用 JSON</option>

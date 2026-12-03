@@ -534,6 +534,22 @@ textarea:focus, input:focus, select:focus {
 .composer-row .skill-field { flex: 0 0 300px; }
 .composer-row .number-field { flex: 0 0 220px; }
 .composer-row button[type="submit"] { flex: 0 0 auto; }
+
+/* 通知页：设置项收成一行，Webhook 列表的标题和动作放在同一条工具栏。 */
+.notification-settings { padding: 14px 20px; }
+.notification-settings-line { display: flex; align-items: center; gap: 12px 20px; flex-wrap: wrap; }
+.notification-settings .inline {
+  align-self: center;
+  padding-bottom: 0;
+  color: var(--secondary);
+  font-size: 13px;
+}
+.notification-settings .inline input[type="number"] { width: 128px; margin: 0; }
+.notification-settings .field-unit { color: var(--muted); font-size: 12px; }
+.notification-settings-line > button { margin-left: auto; }
+.notification-settings + .notification-toolbar { margin-top: 16px; }
+.notification-toolbar strong { color: var(--ink); font-size: 14px; font-weight: 600; }
+.notification-toolbar .meta { margin-top: 0; }
 .form-row {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));

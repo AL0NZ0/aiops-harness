@@ -1556,6 +1556,8 @@ function renderNotifications() {
     `
   }).join('') : '<tr><td colspan="6" class="empty">还没有通知 webhook。审批、任务失败和 MCP 状态变化不会推送。</td></tr>'
   paint('#notification-webhook-table', `${JSON.stringify(webhooks)}:${writable}`, rows)
+  const count = $('#notification-count')
+  if (count) count.textContent = webhooks.length ? `共 ${webhooks.length} 个渠道` : '还没有渠道'
   consumeNotice(state.notificationNotice, state.notificationNoticeTone, 'notification')
   state.notificationNotice = ''
   state.notificationNoticeTone = ''
@@ -1578,6 +1580,7 @@ function openNotificationEditor(webhook) {
     ? `已保存 ${webhook.urlHost}，留空保持不变`
     : 'https://oapi.dingtalk.com/robot/send?access_token=...'
   form.elements.namedItem('format').value = webhook?.format || 'dingtalk'
+  notificationFormatPicker?.sync()
   form.elements.namedItem('secret').value = ''
   form.elements.namedItem('secret').placeholder = webhook?.hasSecret
     ? '已保存加签密钥，留空保持不变'
@@ -2169,6 +2172,7 @@ let taskSkillPicker = null
 let taskProviderPicker = null
 let taskModelPicker = null
 let userRolePicker = null
+let notificationFormatPicker = null
 
 const selectPickers = new Set()
 let selectPickerOutsideBound = false
@@ -3640,6 +3644,7 @@ taskProviderPicker = setupSelectPicker('task-provider')
 taskModelPicker = setupSelectPicker('task-model')
 setupSelectPicker('top-k')
 userRolePicker = setupSelectPicker('user-role')
+notificationFormatPicker = setupSelectPicker('notification-format')
 
 $('#asset-create')?.addEventListener('click', () => openAssetForm())
 $('#known-hosts-open')?.addEventListener('click', openKnownHosts)
