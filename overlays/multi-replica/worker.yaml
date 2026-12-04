@@ -1,0 +1,130 @@
+# 独立任务 worker：不监听端口，只从 MySQL 队列领取 origin=web|alert 的任务。
+# 和 API 副本共用 aiops-data（RWX）、MySQL、Redis；每个 Pod 的 AIOPS_INSTANCE_ID 必须唯一。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aiops-worker
+  namespace: aiops
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
+  selector:
+    matchLabels:
+      app: aiops-worker
+  template:
+    metadata:
+      labels:
+        app: aiops-worker
+    spec:
+      # 必须大于 AIOPS_TASK_DRAIN_MS（默认 15000 毫秒）；这里留足排空和进程退出时间。
+      terminationGracePeriodSeconds: 60
+      # 尽量分散到不同节点，避免单节点故障把所有 worker 一起带走。
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: aiops-worker
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: aiops
+          image: aiops-harness:v0.4.12
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - secretRef:
+                name: aiops-secrets
+          env:
+            - name: AIOPS_CONFIG
+              value: /app/config/platform.json
+            - name: AIOPS_AUTH
+              value: local
+            - name: AIOPS_PUBLIC_URL
+              valueFrom:
+                configMapKeyRef: { name: aiops-config, key: AIOPS_PUBLIC_URL }
+            - name: AIOPS_DB_HOST
+              value: mysql
+            - name: AIOPS_DB_PORT
+              value: "3306"
+            - name: AIOPS_DB_NAME
+              valueFrom:
+                secretKeyRef: { name: mysql-secrets, key: MYSQL_DATABASE }
+            - name: AIOPS_DB_USER
+              valueFrom:
+                secretKeyRef: { name: mysql-secrets, key: MYSQL_USER }
+            - name: AIOPS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: mysql-secrets, key: MYSQL_PASSWORD }
+            - name: AIOPS_DB_CONNECT_TIMEOUT_MS
+              value: "60000"
+            - name: AIOPS_DB_POOL_SIZE
+              value: "25"
+            - name: AIOPS_DB_QUEUE_LIMIT
+              value: "500"
+            - name: AIOPS_REDIS_HOST
+              value: redis
+            - name: AIOPS_REDIS_PORT
+              value: "6379"
+            - name: AIOPS_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: aiops-secrets, key: AIOPS_REDIS_PASSWORD }
+            - name: AIOPS_REDIS_REQUIRED
+              value: "1"
+            - name: AIOPS_REDIS_PREFIX
+              value: "aiops:"
+            - name: AIOPS_ROLE
+              value: worker
+            - name: AIOPS_INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: AIOPS_TASK_QUEUE
+              value: "1"
+            - name: AIOPS_TASK_WORKER_CONCURRENCY
+              value: "8"
+            - name: AIOPS_TASK_QUEUE_POLL_MS
+              value: "1000"
+            - name: AIOPS_CONFIG_SYNC_MS
+              value: "10000"
+            - name: AIOPS_KNOWLEDGE_ROOT
+              value: /app/data/knowledge
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+            - name: config
+              mountPath: /app/config/platform.json
+              subPath: platform.json
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: aiops-data
+        - name: config
+          configMap:
+            name: aiops-config
+        - name: tmp
+          emptyDir: {}

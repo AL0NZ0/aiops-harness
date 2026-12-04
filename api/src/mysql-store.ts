@@ -11,12 +11,18 @@ import type {
 import type {
   ApprovalDecision,
   ApprovalQuery,
+  McpSessionRecord,
   QueryPage,
   Store,
   StoreTx,
   TaskQuery,
+  TaskRunnerRecord,
   TaskVisibility,
 } from './store.ts'
+import type { AssetProbeResult } from './asset-probe.ts'
+import { DocumentConflictError, MySqlDocumentBackend, type DocSnapshot, type JsonDocBackend } from './json-doc.ts'
+import { isTransientDbError } from './db-errors.ts'
+import { incCounter } from './metrics.ts'
 import type {
   Approval,
   AuditDecision,
@@ -75,17 +81,25 @@ export interface MySqlConfig {
 type Executor = Pool | PoolConnection
 
 class MySqlBase implements StoreTx {
-  constructor(protected readonly db: Executor) {}
+  /**
+   * retryReads 只在连接池实例上开启；事务里的连接出错后事务已经不可继续，不能重试。
+   */
+  constructor(
+    protected readonly db: Executor,
+    private readonly retryReads = false,
+  ) {}
 
   async saveTask(task: Task): Promise<void> {
     await this.run(
       `INSERT INTO tasks
-        (id, session_id, owner_id, title, prompt, skill, status, origin, runner_id, alert_source_id, created_at, updated_at, result, error, \`usage\`)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (id, session_id, owner_id, title, prompt, skill, status, origin, runner_id, alert_source_id,
+         provider, model, created_at, updated_at, result, error, \`usage\`)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE
         session_id=VALUES(session_id), owner_id=VALUES(owner_id), title=VALUES(title),
         prompt=VALUES(prompt), skill=VALUES(skill), status=VALUES(status), origin=VALUES(origin),
         runner_id=VALUES(runner_id), alert_source_id=VALUES(alert_source_id),
+        provider=VALUES(provider), model=VALUES(model),
         created_at=VALUES(created_at), updated_at=VALUES(updated_at),
         result=VALUES(result), error=VALUES(error), \`usage\`=VALUES(\`usage\`)`,
       [
@@ -99,6 +113,8 @@ class MySqlBase implements StoreTx {
         task.origin ?? null,
         task.runnerId ?? null,
         task.alertSourceId ?? null,
+        task.provider ?? null,
+        task.model ?? null,
         task.createdAt,
         task.updatedAt,
         task.result ?? null,
@@ -285,8 +301,17 @@ class MySqlBase implements StoreTx {
   }
 
   protected async rows(sql: string, params: unknown[] = []): Promise<RowDataPacket[]> {
-    const [result] = await this.db.query(sql, params)
-    return result as RowDataPacket[]
+    try {
+      const [result] = await this.db.query(sql, params)
+      return result as RowDataPacket[]
+    } catch (error) {
+      // 只读查询遇到故障切换/连接被关可以安全重试一次；写路径不重试，交给 HTTP 503。
+      if (!this.retryReads || !isTransientDbError(error)) throw error
+      incCounter('aiops_db_read_retries_total', {})
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      const [result] = await this.db.query(sql, params)
+      return result as RowDataPacket[]
+    }
   }
 
   protected async run(sql: string, params: unknown[] = []): Promise<ResultSetHeader> {
@@ -303,10 +328,10 @@ export class MySqlStore extends MySqlBase implements Store, AuthStore {
   constructor(config: MySqlConfig) {
     const connectionLimit = Number.isInteger(config.connectionLimit) && config.connectionLimit! > 0
       ? config.connectionLimit!
-      : 20
+      : 50
     const queueLimit = Number.isInteger(config.queueLimit) && config.queueLimit! >= 0
       ? config.queueLimit!
-      : 100
+      : 500
     const pool = createPool({
       host: config.host,
       port: config.port,
@@ -320,8 +345,105 @@ export class MySqlStore extends MySqlBase implements Store, AuthStore {
       connectTimeout: 5_000,
       timezone: 'Z',
     })
-    super(pool)
+    super(pool, true)
     this.pool = pool
+  }
+
+  /**
+   * mysql2 没有公开池统计接口，只能读内部队列。字段名在 3.x 稳定；
+   * 任何字段缺失都按 0 处理，绝不能让 /metrics 因为统计失败而 500。
+   */
+  poolStats(): { connectionLimit: number; total: number; idle: number; active: number; queued: number } {
+    // mysql2/promise 的 Pool 只是包装层，真正的连接队列在 pool.pool 上。
+    const internals = (this.pool as unknown as { pool?: unknown }).pool as
+      | {
+          _allConnections?: { length?: number }
+          _freeConnections?: { length?: number }
+          _connectionQueue?: { length?: number }
+          config?: { connectionLimit?: number }
+        }
+      | undefined
+    const total = internals?._allConnections?.length ?? 0
+    const idle = internals?._freeConnections?.length ?? 0
+    return {
+      connectionLimit: internals?.config?.connectionLimit ?? 0,
+      total,
+      idle,
+      active: Math.max(0, total - idle),
+      queued: internals?._connectionQueue?.length ?? 0,
+    }
+  }
+
+  /**
+   * 原子领取排队任务：事务里 SELECT ... FOR UPDATE SKIP LOCKED 拿到一行后立即标 running。
+   * SKIP LOCKED 让多个副本各领各的，不会互相等锁；所有写操作同一事务提交，进程崩溃时
+   * 未提交的领取自动回滚，任务仍是 queued，重启后会再次被领取。
+   */
+  async claimQueuedTask(runnerId: string, now: string): Promise<Task | undefined> {
+    const conn = await this.pool.getConnection()
+    try {
+      await conn.beginTransaction()
+      const [rows] = await conn.query(
+        `SELECT * FROM tasks
+         WHERE status = 'queued' AND origin IN ('web', 'alert')
+         ORDER BY created_at ASC, id ASC
+         LIMIT 1 FOR UPDATE SKIP LOCKED`,
+      )
+      const row = Array.isArray(rows) ? (rows[0] as RowDataPacket | undefined) : undefined
+      if (!row) {
+        await conn.commit()
+        return undefined
+      }
+      const task = taskOf(row)
+      await conn.query(
+        'UPDATE tasks SET status = ?, runner_id = ?, updated_at = ? WHERE id = ?',
+        ['running', runnerId, now, task.id],
+      )
+      await conn.commit()
+      task.status = 'running'
+      task.runnerId = runnerId
+      task.updatedAt = now
+      return task
+    } catch (error) {
+      await conn.rollback().catch(() => undefined)
+      throw error
+    } finally {
+      conn.release()
+    }
+  }
+
+  async heartbeatTaskRunner(runnerId: string, now: string): Promise<void> {
+    await this.run(
+      `INSERT INTO task_runners (runner_id, started_at, last_seen_at) VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE last_seen_at = VALUES(last_seen_at)`,
+      [runnerId, now, now],
+    )
+  }
+
+  async deleteTaskRunner(runnerId: string): Promise<void> {
+    await this.run('DELETE FROM task_runners WHERE runner_id = ?', [runnerId])
+  }
+
+  async listTaskRunners(): Promise<TaskRunnerRecord[]> {
+    const rows = await this.rows('SELECT runner_id, started_at, last_seen_at FROM task_runners')
+    return rows.map((row) => ({
+      runnerId: String(row.runner_id),
+      startedAt: String(row.started_at),
+      lastSeenAt: String(row.last_seen_at),
+    }))
+  }
+
+  async pruneTaskRunnersBefore(cutoff: string): Promise<number> {
+    const result = await this.run('DELETE FROM task_runners WHERE last_seen_at < ?', [cutoff])
+    return result.affectedRows
+  }
+
+  async listActiveRunnerTasks(): Promise<Task[]> {
+    const rows = await this.rows(
+      `SELECT * FROM tasks
+       WHERE status IN ('running', 'awaiting_approval') AND origin IN ('web', 'alert') AND runner_id IS NOT NULL`,
+    )
+    return rows.map(taskOf)
   }
 
   async init(): Promise<void> {
@@ -469,6 +591,52 @@ export class MySqlStore extends MySqlBase implements Store, AuthStore {
         KEY idx_security_events_at (at)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
     `)
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS mcp_sessions (
+        id VARCHAR(64) PRIMARY KEY,
+        actor_id VARCHAR(64) NOT NULL,
+        task_id VARCHAR(64) NOT NULL DEFAULT '',
+        auto_task TINYINT(1) NOT NULL DEFAULT 0,
+        created_at VARCHAR(32) NOT NULL,
+        last_seen_at VARCHAR(32) NOT NULL,
+        KEY idx_mcp_sessions_last_seen (last_seen_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+    `)
+    // 运行数据从 data/*.json 迁到数据库：整份文档一行，写入带版本号做 CAS。
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS documents (
+        name VARCHAR(128) PRIMARY KEY,
+        body LONGTEXT NOT NULL,
+        version BIGINT NOT NULL DEFAULT 1,
+        updated_at VARCHAR(32) NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+    `)
+    // 后台任务选主：过期的租约可以被其他副本抢占，持有者按 TTL 续约。
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS leases (
+        name VARCHAR(128) PRIMARY KEY,
+        owner VARCHAR(200) NOT NULL,
+        expires_at BIGINT NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+    `)
+    // 资产连接探测结果落库，选主副本探测，其他副本读同一份结果。
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS asset_probes (
+        name VARCHAR(255) PRIMARY KEY,
+        body TEXT NOT NULL,
+        updated_at VARCHAR(32) NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+    `)
+    // 任务执行实例心跳：主副本据此回收执行进程已经消失的 running/awaiting_approval 任务。
+    // 只存实例号和心跳时间，不含任务内容；正常退出时删除，异常退出留给孤儿清理。
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS task_runners (
+        runner_id VARCHAR(128) PRIMARY KEY,
+        started_at VARCHAR(32) NOT NULL,
+        last_seen_at VARCHAR(32) NOT NULL,
+        KEY idx_task_runners_last_seen (last_seen_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+    `)
     await this.pool.query(
       'INSERT IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?)',
       [new Date().toISOString()],
@@ -550,6 +718,14 @@ export class MySqlStore extends MySqlBase implements Store, AuthStore {
             await this.ensureIndex('security_events', 'idx_security_events_type_at', '(type, at)')
             // 终态任务清理按状态 + updated_at；任务列表仍走已有的状态/创建时间索引。
             await this.ensureIndex('tasks', 'idx_tasks_status_updated', '(status, updated_at)')
+          },
+        },
+        {
+          version: 11,
+          run: async () => {
+            // 持久化队列需要重启后仍按原 provider/model 执行，不能只靠进程内闭包。
+            await this.ensureColumn('tasks', 'provider', 'VARCHAR(64) NULL')
+            await this.ensureColumn('tasks', 'model', 'VARCHAR(128) NULL')
           },
         },
       ]
@@ -924,6 +1100,99 @@ export class MySqlStore extends MySqlBase implements Store, AuthStore {
     }
   }
 
+  /** 运行数据文档：读取整份 JSON，version 用于多副本写入 CAS。 */
+  async readDocument(name: string): Promise<DocSnapshot | undefined> {
+    const rows = await this.rows('SELECT body, version FROM documents WHERE name = ?', [name])
+    const row = rows[0] as { body?: unknown; version?: unknown } | undefined
+    if (!row) return undefined
+    return { body: String(row.body ?? ''), version: Number(row.version ?? 0) }
+  }
+
+  async documentVersion(name: string): Promise<number> {
+    const rows = await this.rows('SELECT version FROM documents WHERE name = ?', [name])
+    return Number((rows[0] as { version?: unknown } | undefined)?.version ?? 0)
+  }
+
+  async writeDocument(name: string, body: string, expectedVersion: number): Promise<number> {
+    const now = new Date().toISOString()
+    if (expectedVersion <= 0) {
+      try {
+        await this.run('INSERT INTO documents (name, body, version, updated_at) VALUES (?, ?, 1, ?)', [
+          name,
+          body,
+          now,
+        ])
+        return 1
+      } catch (error) {
+        if ((error as { code?: string }).code === 'ER_DUP_ENTRY') throw new DocumentConflictError(name)
+        throw error
+      }
+    }
+    const result = await this.run(
+      'UPDATE documents SET body = ?, version = version + 1, updated_at = ? WHERE name = ? AND version = ?',
+      [body, now, name, expectedVersion],
+    )
+    if (result.affectedRows === 0) throw new DocumentConflictError(name)
+    return expectedVersion + 1
+  }
+
+  documentBackend(name: string): JsonDocBackend {
+    return new MySqlDocumentBackend(this, name)
+  }
+
+  /** 租约：同一时刻只有一个副本持有；持有者按 TTL 续约。 */
+  async tryAcquireLease(name: string, owner: string, ttlMs: number): Promise<boolean> {
+    const now = Date.now()
+    const expiresAt = now + ttlMs
+    await this.run(
+      `INSERT INTO leases (name, owner, expires_at) VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         owner = IF(owner = VALUES(owner) OR expires_at < ?, VALUES(owner), owner),
+         expires_at = IF(owner = VALUES(owner) OR expires_at < ?, VALUES(expires_at), expires_at)`,
+      [name, owner, expiresAt, now, now],
+    )
+    const rows = await this.rows('SELECT owner, expires_at FROM leases WHERE name = ?', [name])
+    const row = rows[0] as { owner?: unknown; expires_at?: unknown } | undefined
+    return Boolean(row) && String(row?.owner) === owner && Number(row?.expires_at) > Date.now()
+  }
+
+  async saveAssetProbe(result: AssetProbeResult): Promise<void> {
+    await this.run(
+      `INSERT INTO asset_probes (name, body, updated_at) VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE body = VALUES(body), updated_at = VALUES(updated_at)`,
+      [result.name, JSON.stringify(result), result.checkedAt],
+    )
+  }
+
+  async listAssetProbes(): Promise<AssetProbeResult[]> {
+    const rows = await this.rows('SELECT body FROM asset_probes')
+    const results: AssetProbeResult[] = []
+    for (const row of rows) {
+      try {
+        const value: unknown = JSON.parse(String((row as { body?: unknown }).body ?? ''))
+        if (value && typeof value === 'object' && typeof (value as AssetProbeResult).name === 'string') {
+          results.push(value as AssetProbeResult)
+        }
+      } catch {
+        // 单条脏数据不影响整批，页面上该资产按「未检测」处理。
+      }
+    }
+    return results
+  }
+
+  async deleteAssetProbe(name: string): Promise<void> {
+    await this.run('DELETE FROM asset_probes WHERE name = ?', [name])
+  }
+
+  async pruneAssetProbes(keep: string[]): Promise<void> {
+    if (keep.length === 0) {
+      await this.run('DELETE FROM asset_probes')
+      return
+    }
+    const marks = keep.map(() => '?').join(',')
+    await this.run(`DELETE FROM asset_probes WHERE name NOT IN (${marks})`, keep)
+  }
+
   async purgeTerminalTasksBefore(cutoff: string): Promise<number> {
     const rows = await this.rows(
       `SELECT id FROM tasks
@@ -940,8 +1209,60 @@ export class MySqlStore extends MySqlBase implements Store, AuthStore {
     return result.affectedRows
   }
 
+  async saveMcpSession(record: McpSessionRecord): Promise<void> {
+    await this.run(
+      `INSERT INTO mcp_sessions (id, actor_id, task_id, auto_task, created_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE actor_id = VALUES(actor_id), task_id = VALUES(task_id),
+         auto_task = VALUES(auto_task), last_seen_at = VALUES(last_seen_at)`,
+      [record.id, record.actorId, record.taskId, record.autoTask ? 1 : 0, record.createdAt, record.lastSeenAt],
+    )
+  }
+
+  async getMcpSession(id: string): Promise<McpSessionRecord | undefined> {
+    const rows = await this.rows('SELECT * FROM mcp_sessions WHERE id = ?', [id])
+    const row = rows[0]
+    return row ? mcpSessionOf(row) : undefined
+  }
+
+  async deleteMcpSession(id: string): Promise<void> {
+    await this.run('DELETE FROM mcp_sessions WHERE id = ?', [id])
+  }
+
+  async pruneMcpSessions(keep: number): Promise<McpSessionRecord[]> {
+    const rows = await this.rows(
+      'SELECT * FROM mcp_sessions ORDER BY last_seen_at ASC, id ASC',
+    )
+    const stale = rows.slice(0, Math.max(0, rows.length - keep))
+    if (stale.length === 0) return []
+    const ids = stale.map((row) => String(row.id))
+    const marks = ids.map(() => '?').join(',')
+    await this.run(`DELETE FROM mcp_sessions WHERE id IN (${marks})`, ids)
+    return stale.map(mcpSessionOf)
+  }
+
+  async purgeMcpSessionsBefore(cutoff: string): Promise<McpSessionRecord[]> {
+    const rows = await this.rows('SELECT * FROM mcp_sessions WHERE last_seen_at < ?', [cutoff])
+    if (rows.length === 0) return []
+    const ids = rows.map((row) => String(row.id))
+    const marks = ids.map(() => '?').join(',')
+    await this.run(`DELETE FROM mcp_sessions WHERE id IN (${marks})`, ids)
+    return rows.map(mcpSessionOf)
+  }
+
   async close(): Promise<void> {
     await this.pool.end()
+  }
+}
+
+function mcpSessionOf(row: RowDataPacket): McpSessionRecord {
+  return {
+    id: String(row.id),
+    actorId: String(row.actor_id),
+    taskId: row.task_id ? String(row.task_id) : '',
+    autoTask: Number(row.auto_task) === 1,
+    createdAt: String(row.created_at),
+    lastSeenAt: String(row.last_seen_at),
   }
 }
 
@@ -957,6 +1278,8 @@ function taskOf(row: RowDataPacket): Task {
     ...(row.origin ? { origin: String(row.origin) as TaskOrigin } : {}),
     ...(row.runner_id ? { runnerId: String(row.runner_id) } : {}),
     ...(row.alert_source_id ? { alertSourceId: String(row.alert_source_id) } : {}),
+    ...(row.provider ? { provider: String(row.provider) } : {}),
+    ...(row.model ? { model: String(row.model) } : {}),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
     ...(row.result !== null && row.result !== undefined ? { result: String(row.result) } : {}),

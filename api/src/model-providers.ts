@@ -1,5 +1,4 @@
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import path from 'node:path'
+import { FileJsonDocBackend, type JsonDocBackend } from './json-doc.ts'
 import { OpenAiCompatibleModel, type ChatModel } from './model.ts'
 import { plaintextCodec, type SecretCodec } from './secret-box.ts'
 
@@ -71,10 +70,15 @@ const KEYS = new Set([
 
 export class ModelProviderStore {
   private providers: ModelProvider[] | undefined
+  private version = 0
+  private revision = 0
+  private loadPromise: Promise<void> | undefined
+  private tail: Promise<unknown> = Promise.resolve()
 
   constructor(
     private readonly file: string | null,
     private readonly codec: SecretCodec = plaintextCodec,
+    private readonly backend: JsonDocBackend = new FileJsonDocBackend(file),
   ) {}
 
   async list(): Promise<ModelProviderView[]> {
@@ -93,51 +97,84 @@ export class ModelProviderStore {
   }
 
   async upsert(value: unknown): Promise<ModelProviderView> {
-    await this.load()
-    if (!isRecord(value)) throw new Error('模型 provider 必须是对象')
-    for (const key of Object.keys(value)) {
-      if (!KEYS.has(key)) throw new Error(`模型 provider 包含未知字段 ${key}`)
-    }
-    const name = text(value.name, 'name')
-    if (!NAME.test(name)) throw new Error('name 只能是小写字母、数字、- 和 _')
-    const existing = this.providers!.find((provider) => provider.name === name)
-    const provider = validateProvider(value, existing)
-    if (provider.isDefault && !provider.enabled) throw new Error('默认 provider 必须启用')
-    if (existing) {
-      this.providers = this.providers!.map((item) => (item.name === name ? provider : item))
-    } else {
-      this.providers = [...this.providers!, provider]
-    }
-    if (provider.isDefault) {
-      this.providers = this.providers!.map((item) => (item.name === name ? item : { ...item, isDefault: false }))
-    }
-    await this.persist()
-    return toView(provider)
+    return this.enqueue(async () => {
+      await this.load()
+      this.revision += 1
+      if (!isRecord(value)) throw new Error('模型 provider 必须是对象')
+      for (const key of Object.keys(value)) {
+        if (!KEYS.has(key)) throw new Error(`模型 provider 包含未知字段 ${key}`)
+      }
+      const name = text(value.name, 'name')
+      if (!NAME.test(name)) throw new Error('name 只能是小写字母、数字、- 和 _')
+      const existing = this.providers!.find((provider) => provider.name === name)
+      const provider = validateProvider(value, existing)
+      if (provider.isDefault && !provider.enabled) throw new Error('默认 provider 必须启用')
+      if (existing) {
+        this.providers = this.providers!.map((item) => (item.name === name ? provider : item))
+      } else {
+        this.providers = [...this.providers!, provider]
+      }
+      if (provider.isDefault) {
+        this.providers = this.providers!.map((item) => (item.name === name ? item : { ...item, isDefault: false }))
+      }
+      await this.persist()
+      return toView(provider)
+    })
   }
 
   async remove(name: string): Promise<boolean> {
-    await this.load()
-    const before = this.providers!.length
-    this.providers = this.providers!.filter((provider) => provider.name !== name)
-    if (this.providers.length === before) return false
-    await this.persist()
-    return true
+    return this.enqueue(async () => {
+      await this.load()
+      this.revision += 1
+      const before = this.providers!.length
+      this.providers = this.providers!.filter((provider) => provider.name !== name)
+      if (this.providers.length === before) return false
+      await this.persist()
+      return true
+    })
+  }
+
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(fn, fn)
+    this.tail = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
   }
 
   private async load(): Promise<void> {
-    if (this.providers) return
-    if (!this.file) {
-      this.providers = []
+    if (this.providers === undefined) {
+      this.loadPromise ??= this.loadRecords()
+      this.loadPromise.catch(() => {
+        this.loadPromise = undefined
+      })
+      await this.loadPromise
       return
     }
-    let raw: string
-    try {
-      raw = await readFile(this.file, 'utf8')
-    } catch (error) {
-      if ((error as { code?: string }).code !== 'ENOENT') throw error
-      this.providers = []
-      return
-    }
+    if (!this.backend.shared) return
+    const version = await this.backend.version()
+    if (version === this.version) return
+    const revision = this.revision
+    const before = this.version
+    const doc = await this.backend.read()
+    if (this.version !== before || this.revision !== revision) return
+    const parsed = this.parse(doc.body)
+    this.providers = parsed.providers
+    this.version = doc.version
+    if (parsed.needsMigration) await this.persist()
+  }
+
+  private async loadRecords(): Promise<void> {
+    const doc = await this.backend.read()
+    this.version = doc.version
+    const parsed = this.parse(doc.body)
+    this.providers = parsed.providers
+    if (parsed.needsMigration) await this.persist()
+  }
+
+  private parse(raw: string | null): { providers: ModelProvider[]; needsMigration: boolean } {
+    if (raw === null) return { providers: [], needsMigration: false }
     const parsed: unknown = JSON.parse(raw)
     const value = Array.isArray(parsed) ? parsed : (parsed as { providers?: unknown })?.providers
     if (value !== undefined && !Array.isArray(value)) throw new Error('data/model-providers.json 的 providers 必须是数组')
@@ -160,26 +197,23 @@ export class ModelProviderStore {
     })
     // 保证最多一个默认 provider；旧数据里多个默认时取第一个。
     let defaultSeen = false
-    this.providers = providers.map((provider) => {
-      if (!provider.isDefault) return provider
-      if (defaultSeen) return { ...provider, isDefault: false }
-      defaultSeen = true
-      return provider
-    })
-    if (this.codec.canEncrypt && needsMigration) await this.persist()
+    return {
+      providers: providers.map((provider) => {
+        if (!provider.isDefault) return provider
+        if (defaultSeen) return { ...provider, isDefault: false }
+        defaultSeen = true
+        return provider
+      }),
+      needsMigration,
+    }
   }
 
   private async persist(): Promise<void> {
-    if (!this.file) return
-    await mkdir(path.dirname(this.file), { recursive: true })
     const providers = (this.providers ?? []).map((provider) => ({
       ...provider,
       ...(provider.apiKey ? { apiKey: this.codec.encrypt(provider.apiKey) } : {}),
     }))
-    const temp = `${this.file}.${process.pid}.tmp`
-    await writeFile(temp, JSON.stringify({ providers }, null, 2), { mode: 0o600 })
-    await rename(temp, this.file)
-    await chmod(this.file, 0o600)
+    this.version = await this.backend.write(JSON.stringify({ providers }, null, 2), this.version)
   }
 }
 

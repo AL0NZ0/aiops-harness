@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto'
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import path from 'node:path'
 import { PlatformError } from './errors.ts'
+import { FileJsonDocBackend, type JsonDocBackend } from './json-doc.ts'
 import type { Tool } from './types.ts'
 
 export type ToolRisk = 'read' | 'mutate'
@@ -54,8 +53,13 @@ export class ToolPolicyStore {
   private policies: ToolPolicyMap | undefined
   /** 串行化写操作，避免并发保存时后一请求基于旧快照覆盖前一请求。 */
   private tail: Promise<unknown> = Promise.resolve()
+  private version = 0
+  private revision = 0
 
-  constructor(private readonly file: string | null) {}
+  constructor(
+    private readonly file: string | null,
+    private readonly backend: JsonDocBackend = new FileJsonDocBackend(file),
+  ) {}
 
   async list(): Promise<ToolPolicyMap> {
     await this.tail
@@ -66,6 +70,7 @@ export class ToolPolicyStore {
   async set(name: string, risk: ToolRisk, signature: string, updatedBy: string): Promise<ToolPolicyRecord> {
     return this.enqueue(async () => {
       await this.load()
+      this.revision += 1
       if (!isPolicyToolName(name)) {
         throw new PlatformError('只能给 mcp.* 工具设置审批策略', 400, 'bad_request')
       }
@@ -88,6 +93,7 @@ export class ToolPolicyStore {
   async remove(name: string): Promise<boolean> {
     return this.enqueue(async () => {
       await this.load()
+      this.revision += 1
       if (!this.policies![name]) return false
       const next = { ...this.policies! }
       delete next[name]
@@ -107,35 +113,37 @@ export class ToolPolicyStore {
   }
 
   private async load(): Promise<void> {
-    if (this.policies) return
-    if (!this.file) {
-      this.policies = {}
+    if (this.policies === undefined) {
+      const doc = await this.backend.read()
+      this.version = doc.version
+      this.policies = this.parse(doc.body)
       return
     }
-    let raw: string
-    try {
-      raw = await readFile(this.file, 'utf8')
-    } catch (error) {
-      if ((error as { code?: string }).code !== 'ENOENT') throw error
-      this.policies = {}
-      return
-    }
+    if (!this.backend.shared) return
+    const version = await this.backend.version()
+    if (version === this.version) return
+    const revision = this.revision
+    const before = this.version
+    const doc = await this.backend.read()
+    if (this.version !== before || this.revision !== revision) return
+    this.policies = this.parse(doc.body)
+    this.version = doc.version
+  }
+
+  private parse(raw: string | null): ToolPolicyMap {
+    if (raw === null) return {}
+    const label = this.file ?? '工具审批策略'
     let parsed: unknown
     try {
       parsed = JSON.parse(raw)
     } catch {
-      throw new Error(`工具审批策略文件解析失败: ${this.file}`)
+      throw new Error(`工具审批策略文件解析失败: ${label}`)
     }
-    this.policies = validatePolicies(parsed, this.file)
+    return validatePolicies(parsed, label)
   }
 
   private async persist(policies: ToolPolicyMap): Promise<void> {
-    if (!this.file) return
-    await mkdir(path.dirname(this.file), { recursive: true })
-    const temp = `${this.file}.${process.pid}.tmp`
-    await writeFile(temp, JSON.stringify({ version: 1, policies }, null, 2), { mode: 0o600 })
-    await rename(temp, this.file)
-    await chmod(this.file, 0o600)
+    this.version = await this.backend.write(JSON.stringify({ version: 1, policies }, null, 2), this.version)
   }
 }
 

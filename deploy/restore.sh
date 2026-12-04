@@ -9,6 +9,18 @@ cd "$ROOT_DIR"
 log() { printf '[restore] %s\n' "$*" >&2; }
 fail() { log "失败：$*"; exit 1; }
 
+# 兼容 docker compose 插件和独立的 docker-compose：生产宿主机可能只装了后者。
+compose() {
+  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+    docker compose "$@"
+  elif command -v docker-compose >/dev/null 2>&1; then
+    docker-compose "$@"
+  else
+    return 127
+  fi
+}
+has_compose() { compose version >/dev/null 2>&1; }
+
 ARCHIVE=""
 YES=0
 NO_START=0
@@ -67,10 +79,10 @@ tar -C "$TMP_DIR/data" -xzf "$TMP_DIR/data.tar.gz" || fail "data 解包失败"
 
 STOPPED=0
 if [ -z "$TARGET_DB" ] && [ "$MYSQL_MODE" != "host" ]; then
-  if command -v docker >/dev/null 2>&1 \
-      && docker compose -f "$COMPOSE_FILE" ps aiops --status running 2>/dev/null | grep -q aiops; then
+  if has_compose \
+      && compose -f "$COMPOSE_FILE" ps aiops --status running 2>/dev/null | grep -q aiops; then
     log "停止平台容器"
-    docker compose -f "$COMPOSE_FILE" stop aiops
+    compose -f "$COMPOSE_FILE" stop aiops
     STOPPED=1
   fi
 fi
@@ -97,10 +109,10 @@ restore_mysql_compose() {
   case "$database" in
     *[!A-Za-z0-9_]*) fail "库名只允许字母、数字和下划线：$database" ;;
   esac
-  docker compose -f "$COMPOSE_FILE" exec -T mysql sh -c \
+  compose -f "$COMPOSE_FILE" exec -T mysql sh -c \
     "MYSQL_PWD=\"\$MYSQL_ROOT_PASSWORD\" mysql -uroot -e \"CREATE DATABASE IF NOT EXISTS $database CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci\"" \
     || fail "创建目标库失败"
-  docker compose -f "$COMPOSE_FILE" exec -T mysql sh -c \
+  compose -f "$COMPOSE_FILE" exec -T mysql sh -c \
     "MYSQL_PWD=\"\$MYSQL_ROOT_PASSWORD\" mysql -uroot \"$database\"" < "$TMP_DIR/mysql.sql" \
     || fail "导入 $database 失败"
 }
@@ -109,17 +121,17 @@ log "恢复数据库"
 if [ -n "$TARGET_DB" ]; then
   if [ "$MYSQL_MODE" = "host" ] || command -v mysql >/dev/null 2>&1; then
     restore_mysql_host "$TARGET_DB"
-  elif command -v docker >/dev/null 2>&1; then
+  elif has_compose; then
     restore_mysql_compose "$TARGET_DB"
   else
-    fail "恢复指定库需要 mysql 客户端或 docker compose"
+    fail "恢复指定库需要 mysql 客户端，或 docker compose / docker-compose"
   fi
   log "数据库恢复完成：${TARGET_DB}（data 未改动）"
 elif [ "$MYSQL_MODE" = "host" ]; then
   restore_mysql_host "${AIOPS_DB_NAME:?host 模式需要 AIOPS_DB_NAME}"
   log "数据库恢复完成：$AIOPS_DB_NAME"
 else
-  docker compose -f "$COMPOSE_FILE" exec -T mysql sh -c \
+  compose -f "$COMPOSE_FILE" exec -T mysql sh -c \
     'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -u"$MYSQL_USER" "$MYSQL_DATABASE"' < "$TMP_DIR/mysql.sql" \
     || fail "compose MySQL 恢复失败"
   log "数据库恢复完成"
@@ -151,7 +163,7 @@ fi
 
 if [ "$STOPPED" -eq 1 ] && [ "$NO_START" -eq 0 ]; then
   log "启动平台"
-  docker compose -f "$COMPOSE_FILE" start aiops
+  compose -f "$COMPOSE_FILE" start aiops
   for _ in $(seq 1 30); do
     if curl -fsS "http://127.0.0.1:${AIOPS_HTTP_PORT:-8787}/health" >/dev/null 2>&1; then
       log "平台已就绪"

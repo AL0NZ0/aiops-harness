@@ -1,6 +1,5 @@
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import path from 'node:path'
 import type { McpServerConfig, OpsSystem } from '../../extensions/ops-tools/src/index.ts'
+import { FileJsonDocBackend, type JsonDocBackend } from './json-doc.ts'
 import { plaintextCodec, type SecretCodec } from './secret-box.ts'
 
 const SYSTEMS: OpsSystem[] = ['prometheus', 'kubernetes', 'loki', 'elasticsearch']
@@ -87,11 +86,16 @@ export function mcpServerView(server: McpServerConfig): McpServerView {
 
 export class McpServerStore {
   private servers: McpServerConfig[] | undefined
+  private version = 0
+  private revision = 0
+  private loadPromise: Promise<void> | undefined
+  private tail: Promise<unknown> = Promise.resolve()
 
   constructor(
     private readonly file: string | null,
     private readonly seed: McpServerConfig[] = [],
     private readonly codec: SecretCodec = plaintextCodec,
+    private readonly backend: JsonDocBackend = new FileJsonDocBackend(file),
   ) {}
 
   async list(): Promise<McpServerConfig[]> {
@@ -117,44 +121,65 @@ export class McpServerStore {
   }
 
   async replaceValidated(servers: McpServerConfig[]): Promise<McpServerConfig[]> {
-    await this.load()
-    this.servers = servers
-    await this.persist()
-    return clone(servers)
+    return this.enqueue(async () => {
+      await this.load()
+      this.revision += 1
+      await this.persist(servers)
+      this.servers = servers
+      return clone(servers)
+    })
+  }
+
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(fn, fn)
+    this.tail = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
   }
 
   private async load(): Promise<void> {
-    if (this.servers) return
-    if (!this.file) {
-      this.servers = clone(this.seed)
+    if (this.servers === undefined) {
+      this.loadPromise ??= this.loadRecords()
+      this.loadPromise.catch(() => {
+        this.loadPromise = undefined
+      })
+      await this.loadPromise
       return
     }
-    let raw: string
-    try {
-      raw = await readFile(this.file, 'utf8')
-    } catch (error) {
-      if ((error as { code?: string }).code !== 'ENOENT') throw error
-      this.servers = clone(this.seed)
-      return
-    }
-    const parsed: unknown = JSON.parse(raw)
-    const value = Array.isArray(parsed) ? parsed : (parsed as { servers?: unknown })?.servers
-    this.servers = validateMcpServers(value).map((server, index) => decryptHeaders(this.codec, server, index))
-    if (this.codec.canEncrypt && this.servers.some(hasPlaintextHeaders)) await this.persist()
+    if (!this.backend.shared) return
+    const version = await this.backend.version()
+    if (version === this.version) return
+    const revision = this.revision
+    const before = this.version
+    const doc = await this.backend.read()
+    if (this.version !== before || this.revision !== revision) return
+    this.servers = this.parse(doc.body)
+    this.version = doc.version
   }
 
-  private async persist(): Promise<void> {
-    if (!this.file) return
-    await mkdir(path.dirname(this.file), { recursive: true })
-    const servers = (this.servers ?? []).map((server) =>
+  private async loadRecords(): Promise<void> {
+    const doc = await this.backend.read()
+    this.version = doc.version
+    this.servers = this.parse(doc.body)
+    if (this.codec.canEncrypt && this.servers.some(hasPlaintextHeaders)) await this.persist(this.servers)
+  }
+
+  private parse(raw: string | null): McpServerConfig[] {
+    if (raw === null) return clone(this.seed)
+    const parsed: unknown = JSON.parse(raw)
+    const value = Array.isArray(parsed) ? parsed : (parsed as { servers?: unknown })?.servers
+    return validateMcpServers(value).map((server, index) => decryptHeaders(this.codec, server, index))
+  }
+
+  private async persist(servers: McpServerConfig[]): Promise<void> {
+    const encrypted = servers.map((server) =>
       server.headers
         ? { ...server, headers: Object.fromEntries(Object.entries(server.headers).map(([key, value]) => [key, this.codec.encrypt(value)])) }
         : server,
     )
-    const temp = `${this.file}.${process.pid}.tmp`
-    await writeFile(temp, JSON.stringify({ servers }, null, 2), { mode: 0o600 })
-    await rename(temp, this.file)
-    await chmod(this.file, 0o600)
+    this.version = await this.backend.write(JSON.stringify({ servers: encrypted }, null, 2), this.version)
   }
 }
 

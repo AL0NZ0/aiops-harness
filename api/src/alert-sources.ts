@@ -1,6 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import path from 'node:path'
+import { FileJsonDocBackend, type JsonDocBackend } from './json-doc.ts'
 import { PlatformError } from './errors.ts'
 import { nid } from './ids.ts'
 
@@ -88,8 +87,14 @@ export function alertSourceView(source: AlertSource, publicUrl: string): AlertSo
 export class AlertSourceStore {
   private sources: AlertSource[] | undefined
   private tail: Promise<unknown> = Promise.resolve()
+  private version = 0
+  private revision = 0
+  private loadPromise: Promise<void> | undefined
 
-  constructor(private readonly file: string | null) {}
+  constructor(
+    private readonly file: string | null,
+    private readonly backend: JsonDocBackend = new FileJsonDocBackend(file),
+  ) {}
 
   async list(): Promise<AlertSource[]> {
     await this.tail
@@ -107,6 +112,7 @@ export class AlertSourceStore {
   async create(input: unknown): Promise<{ source: AlertSource; token: string }> {
     return this.enqueue(async () => {
       await this.load()
+      this.revision += 1
       const now = new Date().toISOString()
       const token = newAlertToken()
       const source = validateSource(input, undefined, now, {
@@ -127,6 +133,7 @@ export class AlertSourceStore {
   async update(id: string, input: unknown): Promise<AlertSource> {
     return this.enqueue(async () => {
       await this.load()
+      this.revision += 1
       const existing = this.sources!.find((item) => item.id === id)
       if (!existing) throw new PlatformError('告警接入不存在', 404, 'not_found')
       const source = validateSource(input, existing, new Date().toISOString())
@@ -143,6 +150,7 @@ export class AlertSourceStore {
   async remove(id: string): Promise<boolean> {
     return this.enqueue(async () => {
       await this.load()
+      this.revision += 1
       const next = this.sources!.filter((item) => item.id !== id)
       if (next.length === this.sources!.length) return false
       await this.persist(next)
@@ -154,6 +162,7 @@ export class AlertSourceStore {
   rotateToken(id: string): Promise<{ source: AlertSource; token: string }> {
     return this.enqueue(async () => {
       await this.load()
+      this.revision += 1
       const existing = this.sources!.find((item) => item.id === id)
       if (!existing) throw new PlatformError('告警接入不存在', 404, 'not_found')
       const token = newAlertToken()
@@ -186,24 +195,36 @@ export class AlertSourceStore {
   }
 
   private async load(): Promise<void> {
-    if (this.sources) return
-    if (!this.file) {
-      this.sources = []
+    if (this.sources === undefined) {
+      this.loadPromise ??= this.loadRecords()
+      this.loadPromise.catch(() => {
+        this.loadPromise = undefined
+      })
+      await this.loadPromise
       return
     }
-    let text: string
-    try {
-      text = await readFile(this.file, 'utf8')
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        this.sources = []
-        return
-      }
-      throw new Error(`读取告警接入配置失败：${(error as Error).message}`)
-    }
+    if (!this.backend.shared) return
+    const version = await this.backend.version()
+    if (version === this.version) return
+    const revision = this.revision
+    const before = this.version
+    const doc = await this.backend.read()
+    if (this.version !== before || this.revision !== revision) return
+    this.sources = this.parse(doc.body)
+    this.version = doc.version
+  }
+
+  private async loadRecords(): Promise<void> {
+    const doc = await this.backend.read()
+    this.version = doc.version
+    this.sources = this.parse(doc.body)
+  }
+
+  private parse(raw: string | null): AlertSource[] {
+    if (raw === null) return []
     let parsed: unknown
     try {
-      parsed = JSON.parse(text)
+      parsed = JSON.parse(raw)
     } catch (error) {
       throw new Error(`告警接入配置不是合法 JSON：${(error as Error).message}`)
     }
@@ -212,7 +233,7 @@ export class AlertSourceStore {
     }
     const ids = new Set<string>()
     const names = new Set<string>()
-    this.sources = parsed.sources.map((item, index) => {
+    return parsed.sources.map((item, index) => {
       if (!isRecord(item)) throw new Error(`sources[${index}] 必须是对象`)
       const source = validateSource(
         { ...item, tokenHash: undefined, tokenPrefix: undefined },
@@ -238,13 +259,7 @@ export class AlertSourceStore {
   }
 
   private async persist(next: AlertSource[]): Promise<void> {
-    if (!this.file) return
-    await mkdir(path.dirname(this.file), { recursive: true })
-    const payload = { sources: next }
-    const temp = `${this.file}.${process.pid}.tmp`
-    await writeFile(temp, JSON.stringify(payload, null, 2), { mode: 0o600 })
-    await rename(temp, this.file)
-    await chmod(this.file, 0o600)
+    this.version = await this.backend.write(JSON.stringify({ sources: next }, null, 2), this.version)
   }
 }
 

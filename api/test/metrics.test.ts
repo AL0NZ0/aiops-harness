@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createServer } from '../src/http.ts'
-import { incCounter, renderMetrics, resetCounters } from '../src/metrics.ts'
+import { incCounter, observeHttpRequest, renderMetrics, resetCounters } from '../src/metrics.ts'
 import type { Platform } from '../src/platform.ts'
 import { MemoryStore } from '../src/store.ts'
 import type { Approval, Task } from '../src/types.ts'
@@ -17,13 +17,16 @@ function fakePlatform(): Platform {
         { name: 'k8s', ok: true, failures: 0, reviewRequired: true },
         { name: 'prom', ok: false, failures: 3 },
       ],
+      pool: { connectionLimit: 50, total: 12, idle: 9, active: 3, queued: 1 },
     }),
   } as unknown as Platform
 }
 
-test('Prometheus 文本包含任务、审批、工具、MCP 和计数器', async () => {
+test('Prometheus 文本包含任务、审批、工具、MCP、连接池、事件循环和延迟直方图', async () => {
   resetCounters()
   incCounter('aiops_notifications_total', { result: 'sent', type: 'task.failed' }, 2)
+  observeHttpRequest('GET', '/api/tasks/t1/events', 200, 42)
+  observeHttpRequest('GET', '/api/tasks', 304, 5)
   const text = await renderMetrics(fakePlatform(), undefined, Date.now() - 5_000)
   assert.match(text, /aiops_up 1/)
   assert.match(text, /aiops_uptime_seconds [5-9]/)
@@ -40,6 +43,19 @@ test('Prometheus 文本包含任务、审批、工具、MCP 和计数器', async
   assert.match(text, /aiops_mcp_review_required\{server="k8s"\} 1/)
   assert.match(text, /aiops_notifications_total\{result="sent",type="task.failed"\} 2/)
   assert.match(text, /# TYPE aiops_up gauge/)
+  assert.match(text, /aiops_db_pool_connections\{state="active"\} 3/)
+  assert.match(text, /aiops_db_pool_connections\{state="queued"\} 1/)
+  assert.match(text, /aiops_db_pool_limit 50/)
+  assert.match(text, /aiops_event_loop_lag_ms\{quantile="0.99"\}/)
+  assert.match(text, /# TYPE aiops_http_request_duration_seconds histogram/)
+  assert.match(
+    text,
+    /aiops_http_request_duration_seconds_bucket\{method="GET",path="\/api\/tasks\/:id\/events",status="200",le="0.05"\} 1/,
+  )
+  assert.match(
+    text,
+    /aiops_http_request_duration_seconds_count\{method="GET",path="\/api\/tasks",status="304"\} 1/,
+  )
 })
 
 test('存储层按状态聚合任务和审批', async () => {

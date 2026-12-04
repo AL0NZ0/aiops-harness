@@ -225,6 +225,7 @@ MYSQL_PASSWORD=$(openssl rand -hex 32)
 ADMIN_PASSWORD=$(openssl rand -hex 24)
 INTERNAL_TOKEN=$(openssl rand -hex 32)
 METRICS_TOKEN=$(openssl rand -hex 32)
+REDIS_PASSWORD=$(openssl rand -hex 24)
 ```
 
 写根 `.env`：
@@ -247,6 +248,11 @@ AIOPS_DB_PASSWORD='$MYSQL_PASSWORD'
 AIOPS_DB_NAME='aiops'
 AIOPS_DB_CONNECT_TIMEOUT_MS='60000'
 
+# Redis：compose 内置服务，只做限流计数和会话吊销广播，不发布宿主机端口。
+AIOPS_REDIS_PASSWORD='$REDIS_PASSWORD'
+AIOPS_REDIS_REQUIRED='0'
+AIOPS_REDIS_PREFIX='aiops:'
+
 AIOPS_AUTH='local'
 AIOPS_ADMIN_USERNAME='admin'
 AIOPS_ADMIN_PASSWORD='$ADMIN_PASSWORD'
@@ -259,9 +265,22 @@ AIOPS_COOKIE_SECURE='0'
 
 AIOPS_METRICS_TOKEN='$METRICS_TOKEN'
 AIOPS_VERSION='manual-$(date +%Y%m%d-%H%M%S)'
+
+# 持久化任务队列：任务先落 MySQL，由 worker 原子领取；compose 默认开启，这里写出来便于调整。
+AIOPS_TASK_QUEUE='1'
+AIOPS_TASK_WORKER_CONCURRENCY='8'
+AIOPS_TASK_QUEUE_POLL_MS='1000'
+
+# 默认 all：一个容器既接 HTTP 也跑任务。拆出独立 worker 时改成 api，
+# 再用 docker compose --profile worker up -d aiops-worker 启动。
+AIOPS_ROLE='all'
+# 多副本/多 worker 时每个进程唯一；单容器可以留空。
+# AIOPS_INSTANCE_ID=''
+# 多副本配置同步轮询，默认 10 秒。
+# AIOPS_CONFIG_SYNC_MS='10000'
 EOF
 chmod 600 .env
-unset MYSQL_ROOT_PASSWORD MYSQL_PASSWORD ADMIN_PASSWORD INTERNAL_TOKEN METRICS_TOKEN
+unset MYSQL_ROOT_PASSWORD MYSQL_PASSWORD ADMIN_PASSWORD INTERNAL_TOKEN METRICS_TOKEN REDIS_PASSWORD
 ```
 
 必须检查：
@@ -270,9 +289,11 @@ unset MYSQL_ROOT_PASSWORD MYSQL_PASSWORD ADMIN_PASSWORD INTERNAL_TOKEN METRICS_T
 - 只给本机用：`AIOPS_BIND_ADDR='127.0.0.1'`；局域网访问用 `0.0.0.0`。
 - 内网 HTTP 保持 `AIOPS_COOKIE_SECURE='0'`。HTTPS 由反向代理终结时才改为 `1`，并设置 `AIOPS_TRUST_PROXY='1'`，同时保证平台端口只能经反代访问。
 - `MYSQL_PASSWORD` 和 `AIOPS_DB_PASSWORD` 必须相同。
+- `AIOPS_REDIS_PASSWORD` 必须和 Redis 容器使用同一个值（compose 已自动传递）；多副本时把 `AIOPS_REDIS_REQUIRED` 改成 `'1'`，Redis 不可用就摘流量。
 - `AIOPS_UID` / `AIOPS_GID` 用 `id -u` / `id -g` 的实际值。
 - 不要把 `AIOPS_ADMIN_PASSWORD` 写进 `config/` 或提交到 git。它只在空库 bootstrap 时生效。
 - 如使用外部加密密钥，在 `.env` 增加 `AIOPS_SECRET_KEY='...'`；不设置则首次启动自动生成 `data/secret.key`。二选一，不要混用两套不一致的 key。
+- `AIOPS_TASK_QUEUE='1'` 时网页/告警任务先落 MySQL 再由 worker 执行，重启后未开始的任务继续跑；回滚或排查时可改成 `'0'` 重启，数据库不需要回退（队列相关迁移只加可空列和表）。
 
 ### 4.2 初始化 `data/`
 
@@ -288,7 +309,7 @@ printf '{"servers":[]}\n' > data/mcp-servers.json
 chmod 600 data/mcp-servers.json
 ```
 
-平台启动后不要在运行时手改这个文件；MCP 存储会加密 header 并回写。之后一律用「能力 → MCP」页面改。
+平台首次启动会把 `data/mcp-servers.json` 导入 MySQL `documents` 表（资产、凭证、模型 provider、通知、告警源、工具策略同理），之后以 `documents` 为准，不再回写这些 JSON。之后一律用「能力 → MCP」页面改，不要在运行时手改文件。
 
 ### 4.3 校验并启动
 
@@ -307,7 +328,7 @@ curl -sS http://127.0.0.1:8787/health
 curl -sS http://127.0.0.1:8787/ready
 ```
 
-`/health` 只检查进程；`/ready` 检查 MySQL。两者都正常后再打开 `AIOPS_PUBLIC_URL`。
+`/health` 只检查进程；`/ready` 检查 MySQL，配置了 Redis 且 `AIOPS_REDIS_REQUIRED=1` 时也检查 Redis。两者都正常后再打开 `AIOPS_PUBLIC_URL`。Redis 由 compose 的 `redis` 服务提供，密码取 `.env` 的 `AIOPS_REDIS_PASSWORD`，不发布宿主机端口。
 
 检查 `/metrics` 的 token：
 
@@ -395,6 +416,14 @@ git pull
 docker compose up -d --build
 ```
 
+升级会重建容器：进程收到 SIGTERM 后先停止领取，最多等 `AIOPS_TASK_DRAIN_MS`（默认 15 秒）让运行中任务结束；超时的任务标失败，已入队但还没开始的 queued 任务由 worker 继续执行。Compose 的 `stop_grace_period` 是 30 秒，必须大于 drain。`/mcp` 会话已落 MySQL，DSH 端不需要重新 `initialize`。
+
+从 0.4.4 及更早版本升级到 0.4.5：首次启动会把 `data/` 里的资产、凭证、MCP、模型 provider、通知、告警源和工具策略导入 MySQL `documents` 表，日志出现「已将旧 JSON 数据导入 MySQL」即成功，随后以数据库为准。升级前先备份 MySQL 和 `data/`；升级后不要在运行时改这些 JSON 文件，页面修改不会回写。**回滚旧版本前必须先用 `./deploy/export-documents.sh` 把 `documents` 表导回 `data/*.json`**，否则旧版本读导入前快照，升级后的修改会丢。
+
+从 0.4.5 升级到 0.4.6：compose 会新增 `redis` 服务，`docker compose up -d --build` 会自动创建；`.env` 需要补 `AIOPS_REDIS_PASSWORD`（不补时 compose 用内置默认值，生产必须改）。单副本保持 `AIOPS_REDIS_REQUIRED='0'` 即可，Redis 起不来不影响平台；多副本再改成 `'1'`。Redis 不做持久化，重启后限流计数清零，不需要备份。
+
+拆独立 worker（可选）：`.env` 设 `AIOPS_ROLE='api'`，启动 `docker compose --profile worker up -d aiops-worker`。只改 API 角色却不启动 worker，任务会一直排队；多个 worker 必须各自设置唯一 `AIOPS_INSTANCE_ID`（compose 用 `AIOPS_WORKER_INSTANCE_ID`）。worker 不监听端口，`docker compose ps` 里显示 running 即可，日志应有 `platform worker started`。
+
 MCP 升级：在每个 MCP 目录分别执行（只读 K8s、VM、ES、各写权限集群）。
 
 ```sh
@@ -422,7 +451,7 @@ MCP 目录没有本地卷，kubeconfig 和 `nginx.conf` 就在目录里，不需
 
 - 不要重新生成 `AIOPS_SECRET_KEY`。要么继续使用旧 `data/secret.key`，要么把旧 key 注入环境变量，两边必须一致。
 - 恢复旧 MySQL 数据后，根 `.env` 里的 `AIOPS_ADMIN_PASSWORD` 不会重置已有管理员密码。
-- `data/` 和 MySQL 必须成对迁移。
-- 迁移前先在非生产演练恢复，确认 `enc:v1:` 字段能解密。
+- `data/` 和 MySQL 必须成对迁移；0.4.5 起七份运行配置以 MySQL `documents` 表为准，旧 JSON 只在首次启动导入，迁移后必须把 MySQL 和历史 `data/*.json` 一起保留。
+- 迁移前先在非生产演练恢复，确认 `enc:v1:` 字段能解密，并检查启动日志里的旧 JSON 导入结果。
 
 更完整的备份/恢复命令见 `deploy/README.md`、`deploy/restore.sh` 和 `docs/使用手册.md`。

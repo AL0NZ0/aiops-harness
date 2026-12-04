@@ -1,55 +1,113 @@
+x-aiops-common: &aiops-common
+  build:
+    context: .
+    dockerfile: deploy/Dockerfile
+  image: aiops-harness:${AIOPS_VERSION:-latest}
+  restart: unless-stopped
+  init: true
+  # 绑定挂载的 data/ 归宿主用户所有；容器用同一 UID/GID 才能读写 0600 文件。
+  # Linux/macOS 在 .env 里设置 AIOPS_UID=$(id -u)、AIOPS_GID=$(id -g)。
+  user: "${AIOPS_UID:?在 .env 设置 AIOPS_UID（id -u）}:${AIOPS_GID:?在 .env 设置 AIOPS_GID（id -g）}"
+  env_file:
+    - .env
+  volumes:
+    # 运行数据（资产、凭证、MCP、通知、知识库、secret.key）必须持久化。
+    - ./data:/app/data
+  networks:
+    - default
+    # 和 deploy/mcp-* 各 MCP 目录共用；平台按服务名访问，不经过宿主机端口。
+    - aiops
+  depends_on:
+    mysql:
+      condition: service_healthy
+    # 非强依赖：Redis 晚于平台起来时先按本机兜底，连上后自动接管。
+    redis:
+      condition: service_started
+  # 兼容宿主机上单独发布的 MCP；默认部署用 aiops-net 里的服务名。
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  read_only: true
+  tmpfs:
+    - /tmp
+  stop_grace_period: 30s
+  environment: &aiops-env
+    # 容器内统一走 compose 网络；.env 里的本机 MySQL 地址只给宿主机开发用。
+    AIOPS_DB_HOST: mysql
+    AIOPS_DB_PORT: "3306"
+    AIOPS_DB_POOL_SIZE: "${AIOPS_DB_POOL_SIZE:-50}"
+    AIOPS_DB_QUEUE_LIMIT: "${AIOPS_DB_QUEUE_LIMIT:-500}"
+    # GET 列表短缓存，默认关闭；压测确认后再开，例如 2000。
+    AIOPS_HTTP_CACHE_MS: "${AIOPS_HTTP_CACHE_MS:-0}"
+    # 持久化任务队列：任务先落 MySQL 再由 worker 原子领取。多副本必须开启；
+    # 单副本开启后重启会继续执行残留的排队任务。
+    AIOPS_TASK_QUEUE: "${AIOPS_TASK_QUEUE:-1}"
+    AIOPS_TASK_WORKER_CONCURRENCY: "${AIOPS_TASK_WORKER_CONCURRENCY:-8}"
+    AIOPS_TASK_QUEUE_POLL_MS: "${AIOPS_TASK_QUEUE_POLL_MS:-1000}"
+    # 多副本共享限流和会话吊销；不设 AIOPS_REDIS_URL 时按 redis 服务名拼 URL。
+    # 默认非强依赖：Redis 故障时退化为单副本语义，平台继续服务。
+    AIOPS_REDIS_HOST: "${AIOPS_REDIS_HOST:-redis}"
+    AIOPS_REDIS_PORT: "${AIOPS_REDIS_PORT:-6379}"
+    AIOPS_REDIS_PASSWORD: "${AIOPS_REDIS_PASSWORD:-aiops-local-redis}"
+    AIOPS_REDIS_REQUIRED: "${AIOPS_REDIS_REQUIRED:-0}"
+    AIOPS_REDIS_PREFIX: "${AIOPS_REDIS_PREFIX:-aiops:}"
+    AIOPS_HOST: 0.0.0.0
+    AIOPS_PORT: "8787"
+    # 容器里的 127.0.0.1 是容器自己；上游 MCP 在页面里按 host.docker.internal 或服务名添加。
+    AIOPS_CONFIG: /app/config/platform.json
+    AIOPS_WEB_ROOT: /app/web
+    AIOPS_OPENAPI_FILE: /app/docs/openapi.json
+    AIOPS_SECRET_KEY_FILE: /app/data/secret.key
+    TZ: Asia/Shanghai
+
 services:
   aiops:
-    build:
-      context: .
-      dockerfile: deploy/Dockerfile
-    image: aiops-harness:${AIOPS_VERSION:-latest}
+    <<: *aiops-common
     container_name: aiops-harness
-    restart: unless-stopped
-    init: true
-    # 绑定挂载的 data/ 归宿主用户所有；容器用同一 UID/GID 才能读写 0600 文件。
-    # Linux/macOS 在 .env 里设置 AIOPS_UID=$(id -u)、AIOPS_GID=$(id -g)。
-    user: "${AIOPS_UID:?在 .env 设置 AIOPS_UID（id -u）}:${AIOPS_GID:?在 .env 设置 AIOPS_GID（id -g）}"
-    env_file:
-      - .env
+    # 默认 all：单进程同时接 HTTP 和跑任务。拆分为 api + worker 时在 .env 设 AIOPS_ROLE=api，
+    # 再用 `docker compose --profile worker up -d` 启动独立的 aiops-worker。
     environment:
-      # 容器内统一走 compose 网络；.env 里的本机 MySQL 地址只给宿主机开发用。
-      AIOPS_DB_HOST: mysql
-      AIOPS_DB_PORT: "3306"
-      AIOPS_DB_POOL_SIZE: "${AIOPS_DB_POOL_SIZE:-20}"
-      AIOPS_DB_QUEUE_LIMIT: "${AIOPS_DB_QUEUE_LIMIT:-100}"
-      AIOPS_HOST: 0.0.0.0
-      AIOPS_PORT: "8787"
-      # 容器里的 127.0.0.1 是容器自己；上游 MCP 在页面里按 host.docker.internal 或服务名添加。
-      AIOPS_CONFIG: /app/config/platform.json
-      AIOPS_WEB_ROOT: /app/web
-      AIOPS_OPENAPI_FILE: /app/docs/openapi.json
-      AIOPS_SECRET_KEY_FILE: /app/data/secret.key
-      TZ: Asia/Shanghai
+      <<: *aiops-env
+      AIOPS_ROLE: "${AIOPS_ROLE:-all}"
     ports:
       # 默认只绑回环；局域网访问在 .env 里设置 AIOPS_BIND_ADDR=0.0.0.0。
       - "${AIOPS_BIND_ADDR:-127.0.0.1}:${AIOPS_HTTP_PORT:-8787}:8787"
-    volumes:
-      # 运行数据（资产、凭证、MCP、通知、知识库、secret.key）必须持久化。
-      - ./data:/app/data
-    networks:
-      - default
-      # 和 deploy/mcp-* 各 MCP 目录共用；平台按服务名访问，不经过宿主机端口。
-      - aiops
-    depends_on:
-      mysql:
-        condition: service_healthy
-    # 兼容宿主机上单独发布的 MCP；默认部署用 aiops-net 里的服务名。
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    read_only: true
-    tmpfs:
-      - /tmp
-    stop_grace_period: 30s
+
+  aiops-worker:
+    <<: *aiops-common
+    # 独立任务消费者，不监听端口；默认不启动，需要拆分时加 --profile worker。
+    # 多副本横向扩容时每个容器必须设置不同的 AIOPS_INSTANCE_ID。
+    profiles: ["worker"]
+    container_name: aiops-harness-worker
+    command: ["node", "dist/api/src/main.js"]
+    environment:
+      <<: *aiops-env
+      AIOPS_ROLE: worker
+      AIOPS_INSTANCE_ID: "${AIOPS_WORKER_INSTANCE_ID:-aiops-worker}"
+    # worker 不提供 /health，禁用镜像自带的 HTTP 健康检查，否则会一直被判定为 unhealthy。
+    healthcheck:
+      disable: true
+
+  redis:
+    # 只给平台做限流计数、会话吊销广播等瞬时协调，不做持久化；容器重启后计数清零。
+    # 不发布端口，也不加入 aiops-net，只有默认 compose 网络内的平台/worker 能访问。
+    image: redis:7-alpine
+    container_name: aiops-harness-redis
+    restart: unless-stopped
+    command:
+      - sh
+      - -c
+      - exec redis-server --save '' --appendonly no --requirepass "$${AIOPS_REDIS_PASSWORD}"
+    environment:
+      AIOPS_REDIS_PASSWORD: "${AIOPS_REDIS_PASSWORD:-aiops-local-redis}"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${AIOPS_REDIS_PASSWORD}\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
 
   mysql:
     image: mysql:8.4

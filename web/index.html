@@ -766,6 +766,7 @@
         <div class="token-row">
           <code class="token-value" spellcheck="false"></code>
           <button type="button" class="ghost" data-copy-token>复制</button>
+          <button type="button" class="ghost" data-open-client-config hidden>生成 DSH / WorkBuddy 配置</button>
           <button type="button" class="ghost" data-dismiss-token>我已保存</button>
         </div>
       </div>
@@ -818,6 +819,7 @@
         <div class="token-row">
           <code class="token-value" spellcheck="false"></code>
           <button type="button" class="ghost" data-copy-token>复制</button>
+          <button type="button" class="ghost" data-open-client-config hidden>生成 DSH / WorkBuddy 配置</button>
           <button type="button" class="ghost" data-dismiss-token>我已保存</button>
         </div>
       </div>
@@ -932,6 +934,26 @@
             <button type="submit" id="reset-password-submit">重置密码</button>
           </div>
         </form>
+      </div>
+    </div>
+    <div id="client-config-modal" class="modal-mask" hidden>
+      <div class="modal client-config-modal" role="dialog" aria-modal="true" aria-labelledby="client-config-title">
+        <div class="modal-head">
+          <h2 id="client-config-title">客户端配置</h2>
+          <button type="button" class="modal-close" data-close-client-config aria-label="关闭">×</button>
+        </div>
+        <p id="client-config-target" class="hint"></p>
+        <p class="token-warning">配置里包含 API key 明文，只显示这一次。只发给对应账号的使用者，不要贴到群聊或工单里；key 泄漏后到「账号 → API Key」轮换或吊销。</p>
+        <div class="client-config-tabs" role="tablist">
+          <button type="button" class="ghost active" data-config-tab="guide">全部（发给用户）</button>
+          <button type="button" class="ghost" data-config-tab="dsh">DSH</button>
+          <button type="button" class="ghost" data-config-tab="workbuddy">WorkBuddy</button>
+        </div>
+        <pre class="client-config-code"><code id="client-config-code"></code></pre>
+        <div class="modal-actions">
+          <button type="button" class="ghost" data-close-client-config>关闭</button>
+          <button type="button" id="client-config-copy" class="primary">复制当前内容</button>
+        </div>
       </div>
     </div>
     <div id="asset-form-modal" class="modal-mask" hidden>

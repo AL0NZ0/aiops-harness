@@ -19,7 +19,7 @@ const actors: Actor[] = [
   { id: 'bob', name: 'Bob', roles: ['approver'] },
 ]
 
-async function boot() {
+async function boot(store: MemoryStore = new MemoryStore()) {
   const skills = await loadSkills(path.resolve('extensions/aiops-skills'))
   const tools: Tool[] = [
     {
@@ -48,7 +48,7 @@ async function boot() {
     mcpStore: new McpServerStore(null, []),
     assets: new AssetStore(null),
     credentials: new CredentialStore(null),
-    store: new MemoryStore(),
+    store,
     tools,
   })
   const server = createServer(platform, { internalToken: 'test-token' })
@@ -91,6 +91,27 @@ async function rpc(
     body: text ? (JSON.parse(text) as Record<string, unknown>) : {},
   }
 }
+
+test('内存会话存储按上限淘汰最久未用并按活跃时间回收', async () => {
+  const store = new MemoryStore()
+  const record = (id: string, lastSeenAt: string) => ({
+    id,
+    actorId: 'alice',
+    taskId: '',
+    autoTask: false,
+    createdAt: lastSeenAt,
+    lastSeenAt,
+  })
+  await store.saveMcpSession(record('a', '2026-01-01T00:00:00.000Z'))
+  await store.saveMcpSession(record('b', '2026-01-02T00:00:00.000Z'))
+  await store.saveMcpSession(record('c', '2026-01-03T00:00:00.000Z'))
+  const pruned = await store.pruneMcpSessions(2)
+  assert.deepEqual(pruned.map((item) => item.id), ['a'])
+  assert.equal(await store.getMcpSession('a'), undefined)
+  const purged = await store.purgeMcpSessionsBefore('2026-01-03T00:00:00.000Z')
+  assert.deepEqual(purged.map((item) => item.id), ['b'])
+  assert.equal((await store.getMcpSession('c'))?.id, 'c')
+})
 
 test('MCP 会话回收参数可配置，非法值回退默认', () => {
   const defaults = { ttlMs: 12 * 60 * 60_000, maxSessions: 200 }
@@ -302,5 +323,59 @@ test('远程 MCP：DELETE 会话时自动任务一并收尾', async () => {
     assert.match(finished.result ?? '', /会话空闲/)
   } finally {
     await ctx.close()
+  }
+})
+
+test('远程 MCP：会话落库后可以换副本继续，DELETE 在任一副本都能收尾', async () => {
+  const store = new MemoryStore()
+  const a = await boot(store)
+  const b = await boot(store)
+  try {
+    const init = await rpc(a.base, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
+    const session = init.session!
+    const created = await rpc(
+      a.base,
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'task.create', arguments: { prompt: '排查 checkout-api' } },
+      },
+      session,
+    )
+    const taskId = (
+      JSON.parse((created.body.result as { content: Array<{ text: string }> }).content[0]!.text) as {
+        task: { id: string }
+      }
+    ).task.id
+    const record = await store.getMcpSession(session)
+    assert.equal(record?.actorId, 'alice')
+    assert.equal(record?.taskId, taskId)
+
+    // 换到另一个副本：同一个 Mcp-Session-Id 能继续列工具和查当前任务。
+    const list = await rpc(b.base, { jsonrpc: '2.0', id: 3, method: 'tools/list' }, session)
+    assert.equal(list.status, 200)
+    const got = await rpc(
+      b.base,
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'task.get', arguments: {} } },
+      session,
+    )
+    const gotText = (got.body.result as { content: Array<{ text: string }> }).content[0]!.text
+    assert.equal((JSON.parse(gotText) as { task: { id: string } }).task.id, taskId)
+
+    // 在副本 B 删除会话，副本 A 也应该立即失效，任务在 B 上收尾。
+    const removed = await fetch(`${b.base}/mcp`, {
+      method: 'DELETE',
+      headers: { 'x-actor-id': 'alice', 'mcp-session-id': session },
+    })
+    assert.equal(removed.status, 204)
+    assert.equal(await store.getMcpSession(session), undefined)
+    const finished = await a.platform.getTask('alice', taskId)
+    assert.equal(finished.status, 'succeeded')
+    const after = await rpc(a.base, { jsonrpc: '2.0', id: 5, method: 'tools/list' }, session)
+    assert.equal(after.status, 404)
+  } finally {
+    await a.close()
+    await b.close()
   }
 })

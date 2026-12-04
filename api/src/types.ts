@@ -44,6 +44,12 @@ export interface Task {
   runnerId?: string
   /** 告警接入来源；只有 origin=alert 的任务有，用于结果回推和审计。 */
   alertSourceId?: string
+  /**
+   * 平台任务的模型选择，落库保证重启后队列里的任务仍按原 provider/model 执行。
+   * 外部 Agent 任务通常没有。
+   */
+  provider?: string
+  model?: string
   createdAt: string
   updatedAt: string
   result?: string

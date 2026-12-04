@@ -9,6 +9,17 @@ cd "$ROOT_DIR"
 log() { printf '[backup] %s\n' "$*" >&2; }
 fail() { log "失败：$*"; exit 1; }
 
+# 兼容 docker compose 插件和独立的 docker-compose：生产宿主机可能只装了后者。
+compose() {
+  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+    docker compose "$@"
+  elif command -v docker-compose >/dev/null 2>&1; then
+    docker-compose "$@"
+  else
+    return 127
+  fi
+}
+
 DATA_DIR="${AIOPS_DATA_DIR:-$ROOT_DIR/data}"
 BACKUP_DIR="${BACKUP_DIR:-$ROOT_DIR/backups}"
 RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-14}"
@@ -57,14 +68,14 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aiops-backup.XXXXXX")"
 # 优先用 compose 里的 MySQL 客户端（凭据已经在容器环境里，不出现在宿主机参数里）。
 dump_mysql() {
   local out="$1"
-  if [ "$MYSQL_MODE" = "docker" ] || { [ "$MYSQL_MODE" = "auto" ] && command -v docker >/dev/null 2>&1 \
-      && docker compose -f "$COMPOSE_FILE" ps mysql --status running 2>/dev/null | grep -q mysql; }; then
-    docker compose -f "$COMPOSE_FILE" exec -T mysql sh -c \
+  if [ "$MYSQL_MODE" = "docker" ] || { [ "$MYSQL_MODE" = "auto" ] \
+      && compose -f "$COMPOSE_FILE" ps mysql --status running 2>/dev/null | grep -q mysql; }; then
+    compose -f "$COMPOSE_FILE" exec -T mysql sh -c \
       'MYSQL_PWD="$MYSQL_PASSWORD" exec mysqldump -u"$MYSQL_USER" --single-transaction --routines --triggers --events --no-tablespaces --set-gtid-purged=OFF "$MYSQL_DATABASE"' > "$out" \
-      || fail "docker compose mysqldump 失败"
+      || fail "compose mysqldump 失败"
     return
   fi
-  command -v mysqldump >/dev/null 2>&1 || fail "没有 mysqldump，也没有可用的 compose MySQL"
+  command -v mysqldump >/dev/null 2>&1 || fail "没有 mysqldump，也没有可用的 compose MySQL（docker compose / docker-compose）"
   [ -n "${AIOPS_DB_PASSWORD:-}" ] || fail "设置 AIOPS_DB_PASSWORD 或使用 compose MySQL"
   MYSQL_PWD="$AIOPS_DB_PASSWORD" mysqldump \
     -h "${AIOPS_DB_HOST:-127.0.0.1}" -P "${AIOPS_DB_PORT:-3306}" \

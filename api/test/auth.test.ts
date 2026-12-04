@@ -7,6 +7,7 @@ import {
   AuthError,
   AuthService,
   hashPassword,
+  hashToken,
   toApiKeyView,
   verifyPassword,
 } from '../src/auth.ts'
@@ -16,13 +17,21 @@ import { MemoryStore } from '../src/store.ts'
 
 const PASSWORD = 'correct horse battery staple'
 
-function setup(options: { maxLoginFailures?: number; sessionTouchMs?: number; apiKeyEventMs?: number } = {}) {
+function setup(
+  options: {
+    maxLoginFailures?: number
+    sessionTouchMs?: number
+    sessionCacheMs?: number
+    apiKeyEventMs?: number
+  } = {},
+) {
   let clock = new Date('2026-11-19T00:00:00.000Z')
   const store = new MemoryAuthStore()
   const service = new AuthService(store, {
     now: () => clock,
     maxLoginFailures: options.maxLoginFailures,
     sessionTouchMs: options.sessionTouchMs,
+    sessionCacheMs: options.sessionCacheMs,
     apiKeyEventMs: options.apiKeyEventMs,
     lockoutMs: 60_000,
     failureWindowMs: 60_000,
@@ -94,6 +103,29 @@ test('会话按空闲时间和绝对时间过期，登出立即失效', async ()
 
   const third = await ctx.service.login('alice', PASSWORD)
   await ctx.service.logout(third.token)
+  assert.equal(await ctx.service.verifySession(third.token), undefined)
+})
+
+test('已验证会话按 TTL 命中进程内缓存，登出和停用立即失效', async () => {
+  const ctx = setup({ sessionCacheMs: 3_000 })
+  const user = await ctx.service.createUser({ username: 'alice', password: PASSWORD, roles: ['operator'] })
+  const first = await ctx.service.login('alice', PASSWORD)
+  assert.ok(await ctx.service.verifySession(first.token))
+  // 绕过服务直接删掉存储里的会话，第二次仍应命中缓存。
+  await ctx.store.deleteSession(hashToken(first.token))
+  assert.ok(await ctx.service.verifySession(first.token))
+  // 缓存过期后回源，发现会话已经被删除。
+  ctx.advance(3_001)
+  assert.equal(await ctx.service.verifySession(first.token), undefined)
+
+  const second = await ctx.service.login('alice', PASSWORD)
+  assert.ok(await ctx.service.verifySession(second.token))
+  await ctx.service.logout(second.token)
+  assert.equal(await ctx.service.verifySession(second.token), undefined)
+
+  const third = await ctx.service.login('alice', PASSWORD)
+  assert.ok(await ctx.service.verifySession(third.token))
+  await ctx.service.updateUser(user.id, { status: 'disabled' })
   assert.equal(await ctx.service.verifySession(third.token), undefined)
 })
 
@@ -292,6 +324,23 @@ test('API key 只返回一次明文，可解析、吊销和过期', async () => 
   })
   ctx.advance(1001)
   assert.equal(await ctx.service.resolveApiKey(expiring.token), undefined)
+})
+
+test('API key 解析命中进程内缓存，吊销和 TTL 后回源', async () => {
+  const ctx = setup({ sessionCacheMs: 3_000 })
+  const user = await ctx.service.createUser({ username: 'alice', password: PASSWORD, roles: ['operator'] })
+  const created = await ctx.service.createApiKey(user.id, { name: 'cached', scopes: ['tasks:read'] })
+  assert.ok(await ctx.service.resolveApiKey(created.token))
+  // 绕过服务直接吊销，缓存期内仍然命中。
+  await ctx.store.revokeApiKey(created.key.id, ctx.now().toISOString())
+  assert.ok(await ctx.service.resolveApiKey(created.token))
+  ctx.advance(3_001)
+  assert.equal(await ctx.service.resolveApiKey(created.token), undefined)
+
+  const second = await ctx.service.createApiKey(user.id, { name: 'revoked', scopes: ['tasks:read'] })
+  assert.ok(await ctx.service.resolveApiKey(second.token))
+  assert.equal(await ctx.service.revokeApiKey(second.key.id), true)
+  assert.equal(await ctx.service.resolveApiKey(second.token), undefined)
 })
 
 test('API key 使用事件按间隔降噪，lastUsedAt 仍按 touch 间隔更新', async () => {

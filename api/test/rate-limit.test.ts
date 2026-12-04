@@ -109,6 +109,22 @@ test('AIOPS_TRUST_PROXY=1 时取 XFF 最右侧地址，忽略左侧伪造值', a
   }
 })
 
+test('认证后按账号限流，同一 IP 的不同账号互不影响', async () => {
+  const ctx = await boot({ AIOPS_RATE_LIMIT_MAX: '2', AIOPS_RATE_LIMIT_LOGIN_MAX: '100' })
+  const alice = { 'x-actor-id': 'alice' }
+  const bob = { 'x-actor-id': 'bob' }
+  try {
+    assert.equal((await fetch(`${ctx.running.base}/api/actors`, { headers: alice })).status, 200)
+    assert.equal((await fetch(`${ctx.running.base}/api/actors`, { headers: alice })).status, 200)
+    assert.equal((await fetch(`${ctx.running.base}/api/actors`, { headers: alice })).status, 429)
+    // 同一来源 IP 的另一个账号不受 alice 的桶影响。
+    assert.equal((await fetch(`${ctx.running.base}/api/actors`, { headers: bob })).status, 200)
+  } finally {
+    await ctx.running.close()
+    await ctx.restore()
+  }
+})
+
 test('写请求按账号单独限流，不影响同账号的读请求', async () => {
   const ctx = await boot({
     AIOPS_RATE_LIMIT_MAX: '100',

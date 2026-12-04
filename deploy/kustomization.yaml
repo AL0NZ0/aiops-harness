@@ -8,6 +8,7 @@ resources:
   - k8s/configmap.yaml
   - k8s/pvc.yaml
   - k8s/mysql.yaml
+  - k8s/redis.yaml
   - k8s/deployment.yaml
   - k8s/service.yaml
   - k8s/ingress.yaml
@@ -28,4 +29,4 @@ configMapGenerator:
 images:
   - name: aiops-harness
     newName: aiops-harness
-    newTag: v0.1.0
+    newTag: v0.4.12

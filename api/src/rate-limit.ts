@@ -1,6 +1,8 @@
+import type { RedisCoordinator } from './redis.ts'
+
 /**
- * 进程内固定窗口限流。多实例部署时每个副本各自计数，
- * 真正的全局配额要靠前置网关或 Redis；这里只防单副本上的滥用和误操作。
+ * 固定窗口限流。配置了 Redis 时所有副本共用一个计数窗口；
+ * Redis 不可用（或未配置）时自动退回进程内计数，单副本仍然有效。
  */
 export interface RateLimitOptions {
   windowMs: number
@@ -52,6 +54,36 @@ export class FixedWindowLimiter {
     if (this.checks % 256 !== 0 && this.buckets.size < 10_000) return
     for (const [key, bucket] of this.buckets) {
       if (bucket.resetAt <= now) this.buckets.delete(key)
+    }
+  }
+}
+
+export class RedisBackedLimiter {
+  private readonly local: FixedWindowLimiter
+
+  constructor(
+    private readonly windowMs: number,
+    private readonly redis?: RedisCoordinator,
+  ) {
+    this.local = new FixedWindowLimiter({ windowMs })
+  }
+
+  async check(key: string, max: number): Promise<RateLimitResult> {
+    if (!this.redis) return this.local.check(key, max)
+    if (!this.redis.isReady()) {
+      this.redis.recordFallback('rate_limit')
+      return this.local.check(key, max)
+    }
+    try {
+      const result = await this.redis.fixedWindow(`rate:${key}`, this.windowMs, max)
+      return {
+        allowed: result.allowed,
+        remaining: result.remaining,
+        retryAfterSec: result.allowed ? 0 : Math.max(1, Math.ceil(result.ttlMs / 1000)),
+      }
+    } catch {
+      this.redis.recordFallback('rate_limit')
+      return this.local.check(key, max)
     }
   }
 }

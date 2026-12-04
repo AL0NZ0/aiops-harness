@@ -107,15 +107,27 @@ export interface LoginLockView {
   lockedUntil?: string
 }
 
+/**
+ * 会话/API key 缓存失效事件。多副本通过 Redis pub/sub 广播，
+ * 只带 token 的 SHA-256 或 key id，不带明文凭据。
+ */
+export type AuthCacheInvalidation =
+  | { kind: 'session'; tokenHash?: string }
+  | { kind: 'apiKeys'; keyId?: string }
+
 export interface AuthServiceOptions {
   sessionIdleMs?: number
   sessionAbsoluteMs?: number
   sessionTouchMs?: number
+  /** 已验证会话的进程内缓存时间；0 表示每次请求都回源。默认 3 秒。 */
+  sessionCacheMs?: number
   /** 同一 API key 两次使用事件的最小间隔；持续调用只会在闲置超过该间隔后的首次使用时记一条。 */
   apiKeyEventMs?: number
   maxLoginFailures?: number
   failureWindowMs?: number
   lockoutMs?: number
+  /** 本地缓存失效后通知其他副本；多副本用 Redis 发布，单副本不设置。 */
+  onInvalidate?: (change: AuthCacheInvalidation) => void
   now?: () => Date
 }
 
@@ -237,11 +249,18 @@ export class AuthService {
   private readonly sessionIdleMs: number
   private readonly sessionAbsoluteMs: number
   private readonly sessionTouchMs: number
+  private readonly sessionCacheMs: number
+  private readonly sessionCache = new Map<
+    string,
+    { user: UserRecord; session: SessionRecord; expiresAt: number }
+  >()
+  private readonly apiKeyCache = new Map<string, { result: ApiKeyAuthResult; expiresAt: number }>()
   private readonly apiKeyEventMs: number
   private readonly maxLoginFailures: number
   private readonly failureWindowMs: number
   private readonly lockoutMs: number
   private readonly now: () => Date
+  private readonly onInvalidate?: (change: AuthCacheInvalidation) => void
 
   constructor(
     private readonly store: AuthStore,
@@ -250,11 +269,14 @@ export class AuthService {
     this.sessionIdleMs = options.sessionIdleMs ?? 12 * 60 * 60 * 1000
     this.sessionAbsoluteMs = options.sessionAbsoluteMs ?? 7 * 24 * 60 * 60 * 1000
     this.sessionTouchMs = options.sessionTouchMs ?? 60 * 1000
+    const cacheMs = options.sessionCacheMs ?? 3_000
+    this.sessionCacheMs = Number.isFinite(cacheMs) ? Math.min(Math.max(0, cacheMs), 60_000) : 3_000
     this.apiKeyEventMs = options.apiKeyEventMs ?? 60 * 60 * 1000
     this.maxLoginFailures = options.maxLoginFailures ?? 5
     this.failureWindowMs = options.failureWindowMs ?? 15 * 60 * 1000
     this.lockoutMs = options.lockoutMs ?? 15 * 60 * 1000
     this.now = options.now ?? (() => new Date())
+    this.onInvalidate = options.onInvalidate
   }
 
   async login(username: string, password: string, context: AuthContext = {}): Promise<LoginResult> {
@@ -298,9 +320,26 @@ export class AuthService {
   async verifySession(token: string): Promise<{ user: UserRecord; session: SessionRecord } | undefined> {
     if (!token) return undefined
     const tokenHash = hashToken(token)
+    const now = this.now()
+    const nowMs = now.getTime()
+    const cached = this.sessionCache.get(tokenHash)
+    if (cached && cached.expiresAt > nowMs) {
+      const { user, session } = cached
+      if (session.expiresAt <= now.toISOString() || Date.parse(session.lastSeenAt) + this.sessionIdleMs <= nowMs) {
+        this.sessionCache.delete(tokenHash)
+        await this.store.deleteSession(tokenHash)
+        return undefined
+      }
+      if (nowMs - Date.parse(session.lastSeenAt) >= this.sessionTouchMs) {
+        const lastSeenAt = now.toISOString()
+        await this.store.touchSession(tokenHash, lastSeenAt)
+        session.lastSeenAt = lastSeenAt
+      }
+      return { user, session }
+    }
+    if (cached) this.sessionCache.delete(tokenHash)
     const session = await this.store.getSession(tokenHash)
     if (!session) return undefined
-    const now = this.now()
     if (session.expiresAt <= now.toISOString() || Date.parse(session.lastSeenAt) + this.sessionIdleMs <= now.getTime()) {
       await this.store.deleteSession(tokenHash)
       return undefined
@@ -315,7 +354,54 @@ export class AuthService {
       await this.store.touchSession(tokenHash, lastSeenAt)
       session.lastSeenAt = lastSeenAt
     }
+    this.cacheSession(tokenHash, user, session, nowMs)
     return { user, session }
+  }
+
+  private cacheSession(tokenHash: string, user: UserRecord, session: SessionRecord, nowMs: number): void {
+    if (this.sessionCacheMs <= 0) return
+    if (this.sessionCache.size >= 5_000) {
+      for (const [key, entry] of this.sessionCache) {
+        if (entry.expiresAt <= nowMs) this.sessionCache.delete(key)
+      }
+      if (this.sessionCache.size >= 5_000) {
+        const oldest = this.sessionCache.keys().next().value
+        if (oldest) this.sessionCache.delete(oldest)
+      }
+    }
+    this.sessionCache.set(tokenHash, { user, session, expiresAt: nowMs + this.sessionCacheMs })
+  }
+
+  /** 会话/用户状态变化后清缓存；不传 tokenHash 时整表清空，避免跨实例和批量操作的旧快照。 */
+  private invalidateSessionCache(tokenHash?: string): void {
+    if (tokenHash) this.sessionCache.delete(tokenHash)
+    else this.sessionCache.clear()
+    this.onInvalidate?.(tokenHash ? { kind: 'session', tokenHash } : { kind: 'session' })
+  }
+
+  /**
+   * 其他副本通过 Redis 广播过来的失效事件。只清缓存，不再向外发布，
+   * 避免多个副本互相回环；消息格式不合法时忽略。
+   */
+  applyRemoteInvalidation(change: unknown): void {
+    if (!change || typeof change !== 'object') return
+    const event = change as { kind?: unknown; tokenHash?: unknown; keyId?: unknown }
+    if (event.kind === 'session') {
+      const tokenHash = typeof event.tokenHash === 'string' && event.tokenHash ? event.tokenHash : undefined
+      if (tokenHash) this.sessionCache.delete(tokenHash)
+      else this.sessionCache.clear()
+      return
+    }
+    if (event.kind === 'apiKeys') {
+      const keyId = typeof event.keyId === 'string' && event.keyId ? event.keyId : undefined
+      if (keyId) {
+        for (const [hash, entry] of this.apiKeyCache) {
+          if (entry.result.key.id === keyId) this.apiKeyCache.delete(hash)
+        }
+      } else {
+        this.apiKeyCache.clear()
+      }
+    }
   }
 
   async logout(token: string, context: AuthContext = {}): Promise<void> {
@@ -323,6 +409,7 @@ export class AuthService {
     const tokenHash = hashToken(token)
     const session = await this.store.getSession(tokenHash)
     await this.store.deleteSession(tokenHash)
+    this.invalidateSessionCache(tokenHash)
     if (session) await this.recordEvent('auth.logout', context, { userId: session.userId })
   }
 
@@ -354,7 +441,10 @@ export class AuthService {
   /** 注销指定会话；只能注销自己的会话。返回 false 表示不存在或不属于该用户。 */
   async revokeSession(userId: string, sessionId: string, context: AuthContext = {}): Promise<boolean> {
     const removed = await this.store.deleteSessionForUser(userId, sessionId)
-    if (removed) await this.recordEvent('auth.session_revoked', context, { userId, sessionId })
+    if (removed) {
+      this.invalidateSessionCache()
+      await this.recordEvent('auth.session_revoked', context, { userId, sessionId })
+    }
     return removed
   }
 
@@ -365,7 +455,10 @@ export class AuthService {
     context: AuthContext = {},
   ): Promise<number> {
     const removed = await this.store.deleteOtherSessionsForUser(userId, hashToken(currentToken))
-    if (removed > 0) await this.recordEvent('auth.sessions_revoked', context, { userId, count: removed })
+    if (removed > 0) {
+      this.invalidateSessionCache()
+      await this.recordEvent('auth.sessions_revoked', context, { userId, count: removed })
+    }
     return removed
   }
 
@@ -388,6 +481,7 @@ export class AuthService {
     user.updatedAt = this.now().toISOString()
     await this.store.saveUser(user)
     await this.store.deleteSessionsForUser(user.id)
+    this.invalidateSessionCache()
     if (current && current.userId === user.id) await this.store.createSession(current)
     await this.recordEvent('auth.password_changed', {}, { userId: user.id })
   }
@@ -401,6 +495,7 @@ export class AuthService {
     user.updatedAt = this.now().toISOString()
     await this.store.saveUser(user)
     await this.store.deleteSessionsForUser(user.id)
+    this.invalidateSessionCache()
     // 重置密码视为管理员主动干预，一并清掉该用户的登录失败记录，避免改完密码仍被锁在门外。
     const locksCleared = await this.store.clearLoginFailuresForUsername(user.username)
     await this.recordEvent('auth.password_reset', {}, { userId: user.id, locksCleared })
@@ -463,6 +558,8 @@ export class AuthService {
     if (patch.status !== undefined) user.status = patch.status
     user.updatedAt = this.now().toISOString()
     await this.store.saveUser(user)
+    this.invalidateSessionCache()
+    this.invalidateApiKeyCache()
     if (user.status === 'disabled') await this.store.deleteSessionsForUser(user.id)
     await this.recordEvent('auth.user_updated', {}, { userId: user.id, username: user.username })
     return user
@@ -572,7 +669,10 @@ export class AuthService {
     const key = await this.store.getApiKey(id)
     if (!key) return false
     const revoked = await this.store.revokeApiKey(id, this.now().toISOString())
-    if (revoked) await this.recordEvent('auth.api_key_revoked', {}, { userId: key.userId, keyId: id })
+    if (revoked) {
+      this.invalidateApiKeyCache(id)
+      await this.recordEvent('auth.api_key_revoked', {}, { userId: key.userId, keyId: id })
+    }
     return revoked
   }
 
@@ -581,18 +681,31 @@ export class AuthService {
     if (!match) return undefined
     const [, id, secret] = match
     if (!secret) return undefined
+    const tokenHash = hashToken(token)
+    const now = this.now()
+    const nowMs = now.getTime()
+    const cached = this.apiKeyCache.get(tokenHash)
+    if (cached && cached.expiresAt > nowMs) {
+      const { result } = cached
+      if (result.key.revokedAt || (result.key.expiresAt && result.key.expiresAt <= now.toISOString())) {
+        this.apiKeyCache.delete(tokenHash)
+        return undefined
+      }
+      await this.touchCachedApiKey(result.key, now, nowMs)
+      return result
+    }
+    if (cached) this.apiKeyCache.delete(tokenHash)
     const key = await this.store.getApiKey(id)
     if (!key) return undefined
-    const digest = Buffer.from(hashToken(token), 'hex')
+    const digest = Buffer.from(tokenHash, 'hex')
     const expected = Buffer.from(key.tokenHash, 'hex')
     if (digest.length !== expected.length || !timingSafeEqual(digest, expected)) return undefined
     if (key.revokedAt) return undefined
-    if (key.expiresAt && key.expiresAt <= this.now().toISOString()) return undefined
+    if (key.expiresAt && key.expiresAt <= now.toISOString()) return undefined
     const user = await this.store.getUser(key.userId)
     if (!user || user.status !== 'active') return undefined
-    const now = this.now()
     const previousMs = key.lastUsedAt ? Date.parse(key.lastUsedAt) : Number.NaN
-    const gap = Number.isFinite(previousMs) ? now.getTime() - previousMs : Number.POSITIVE_INFINITY
+    const gap = Number.isFinite(previousMs) ? nowMs - previousMs : Number.POSITIVE_INFINITY
     if (gap >= this.sessionTouchMs) {
       const lastUsedAt = now.toISOString()
       await this.store.touchApiKey(key.id, lastUsedAt)
@@ -602,7 +715,42 @@ export class AuthService {
     if (gap >= this.apiKeyEventMs) {
       await this.recordEvent('auth.api_key_used', context, { userId: user.id, keyId: key.id })
     }
+    this.cacheApiKey(tokenHash, { user, key }, nowMs)
     return { user, key }
+  }
+
+  private async touchCachedApiKey(key: ApiKeyRecord, now: Date, nowMs: number): Promise<void> {
+    const previousMs = key.lastUsedAt ? Date.parse(key.lastUsedAt) : Number.NaN
+    if (Number.isFinite(previousMs) && nowMs - previousMs < this.sessionTouchMs) return
+    const lastUsedAt = now.toISOString()
+    await this.store.touchApiKey(key.id, lastUsedAt)
+    key.lastUsedAt = lastUsedAt
+  }
+
+  private cacheApiKey(tokenHash: string, result: ApiKeyAuthResult, nowMs: number): void {
+    if (this.sessionCacheMs <= 0) return
+    if (this.apiKeyCache.size >= 5_000) {
+      for (const [hash, entry] of this.apiKeyCache) {
+        if (entry.expiresAt <= nowMs) this.apiKeyCache.delete(hash)
+      }
+      if (this.apiKeyCache.size >= 5_000) {
+        const oldest = this.apiKeyCache.keys().next().value
+        if (oldest) this.apiKeyCache.delete(oldest)
+      }
+    }
+    this.apiKeyCache.set(tokenHash, { result, expiresAt: nowMs + this.sessionCacheMs })
+  }
+
+  /** 吊销/轮换后立即失效；不传 id 时整表清空。 */
+  private invalidateApiKeyCache(id?: string): void {
+    if (!id) {
+      this.apiKeyCache.clear()
+    } else {
+      for (const [hash, entry] of this.apiKeyCache) {
+        if (entry.result.key.id === id) this.apiKeyCache.delete(hash)
+      }
+    }
+    this.onInvalidate?.(id ? { kind: 'apiKeys', keyId: id } : { kind: 'apiKeys' })
   }
 
   async listSecurityEvents(

@@ -154,6 +154,9 @@ const state = {
   keys: [],
   keyToken: '',
   keyTokenLabel: '',
+  clientConfig: null,
+  clientConfigTarget: '',
+  clientConfigTab: 'guide',
   sessions: [],
   securityEvents: [],
   securityPage: 1,
@@ -2713,6 +2716,49 @@ function paintKeyTokens() {
       name.hidden = !state.keyTokenLabel
     }
   })
+  document.querySelectorAll('[data-open-client-config]').forEach((node) => {
+    node.hidden = !state.clientConfig
+  })
+}
+
+function clientConfigText() {
+  const config = state.clientConfig
+  if (!config) return ''
+  if (state.clientConfigTab === 'dsh') return config.dsh || ''
+  if (state.clientConfigTab === 'workbuddy') return config.workbuddy || ''
+  return config.guide || ''
+}
+
+function renderClientConfig() {
+  const modal = $('#client-config-modal')
+  if (!modal || modal.hidden) return
+  const code = $('#client-config-code')
+  if (code) code.textContent = clientConfigText()
+  const target = $('#client-config-target')
+  if (target) target.textContent = state.clientConfigTarget || ''
+  modal.querySelectorAll('[data-config-tab]').forEach((button) => {
+    const active = button.dataset.configTab === state.clientConfigTab
+    button.classList.toggle('active', active)
+    button.setAttribute('aria-selected', String(active))
+  })
+  const copy = $('#client-config-copy')
+  if (copy) copy.textContent = '复制当前内容'
+}
+
+function openClientConfig(target) {
+  const modal = $('#client-config-modal')
+  if (!modal || !state.clientConfig) return
+  if (target !== undefined) state.clientConfigTarget = target
+  state.clientConfigTab = 'guide'
+  modal.hidden = false
+  renderClientConfig()
+  window.setTimeout(() => $('#client-config-copy')?.focus(), 0)
+}
+
+function closeClientConfig() {
+  const modal = $('#client-config-modal')
+  if (!modal || modal.hidden) return
+  modal.hidden = true
 }
 
 /** 复制失败时（非 HTTPS 等）退回隐藏 textarea，保证内网 HTTP 也能用。 */
@@ -2739,6 +2785,11 @@ async function copyText(text) {
 }
 
 document.addEventListener('click', async (event) => {
+  const openConfig = event.target.closest('[data-open-client-config]')
+  if (openConfig) {
+    openClientConfig()
+    return
+  }
   const copy = event.target.closest('[data-copy-token]')
   if (copy) {
     if (!state.keyToken) return
@@ -2752,9 +2803,32 @@ document.addEventListener('click', async (event) => {
   if (dismiss) {
     state.keyToken = ''
     state.keyTokenLabel = ''
+    state.clientConfig = null
     paintKeyTokens()
-    settingsNotice('token 已从页面清除；如果还没保存，请吊销后重新签发。', 'warn')
+    closeClientConfig()
+    settingsNotice('token 和客户端配置已从页面清除；如果还没保存，请吊销后重新签发。', 'warn')
   }
+})
+
+const clientConfigModal = $('#client-config-modal')
+clientConfigModal?.addEventListener('click', (event) => {
+  if (event.target === clientConfigModal || event.target.closest('[data-close-client-config]')) {
+    closeClientConfig()
+    return
+  }
+  const tab = event.target.closest('[data-config-tab]')
+  if (!tab) return
+  state.clientConfigTab = tab.dataset.configTab
+  renderClientConfig()
+})
+
+$('#client-config-copy')?.addEventListener('click', async () => {
+  const text = clientConfigText()
+  if (!text) return
+  const button = $('#client-config-copy')
+  const ok = await copyText(text)
+  button.textContent = ok ? '已复制' : '复制失败，请手动选中'
+  window.setTimeout(() => { button.textContent = '复制当前内容' }, 1800)
 })
 
 function renderAccount() {
@@ -2816,6 +2890,7 @@ function renderAccount() {
           <button type="button" class="link" data-toggle-user="${esc(user.id)}" data-status="${user.status === 'disabled' ? 'active' : 'disabled'}">${user.status === 'disabled' ? '启用' : '停用'}</button>
           <button type="button" class="link" data-reset-user="${esc(user.id)}">重置密码</button>
           <button type="button" class="link" data-issue-key="${esc(user.id)}" data-issue-name="${esc(user.username)}">签发 key</button>
+          <button type="button" class="link" data-client-config="${esc(user.id)}" data-client-username="${esc(user.username)}">生成配置</button>
         </td>
       </tr>
     `).join('')
@@ -3062,6 +3137,9 @@ function syncNavGroups(view) {
 function clearTransientFeedback() {
   state.keyToken = ''
   state.keyTokenLabel = ''
+  state.clientConfig = null
+  state.clientConfigTarget = ''
+  closeClientConfig()
   state.alertSourceToken = ''
   state.alertSourcePath = ''
   state.mcpNotice = ''
@@ -4858,6 +4936,8 @@ $('#key-form')?.addEventListener('submit', async (event) => {
     })
     state.keyToken = result.token
     state.keyTokenLabel = result.key?.name || ''
+    state.clientConfig = result.clientConfig || null
+    state.clientConfigTarget = result.clientConfig ? `API key：${result.key?.name || ''}` : ''
     paintKeyTokens()
     form.elements.namedItem('name').value = ''
     form.elements.namedItem('expiresAt').value = ''
@@ -4876,6 +4956,8 @@ $('#key-table')?.addEventListener('click', async (event) => {
       const result = await api('POST', `/api/auth/keys/${encodeURIComponent(rotate.dataset.rotateKey)}/rotate`)
       state.keyToken = result.token
       state.keyTokenLabel = result.key?.name || ''
+      state.clientConfig = result.clientConfig || null
+      state.clientConfigTarget = result.clientConfig ? `API key：${result.key?.name || ''}` : ''
       paintKeyTokens()
       settingsNotice('旧 token 已立即失效。')
       await refresh()
@@ -4915,6 +4997,10 @@ $('#user-form')?.addEventListener('submit', async (event) => {
     })
     state.keyToken = result.token || ''
     state.keyTokenLabel = result.token ? (result.key?.name || keyName || '') : ''
+    state.clientConfig = result.clientConfig || null
+    state.clientConfigTarget = result.clientConfig
+      ? `账号：${result.user?.username || ''} · API key：${result.key?.name || keyName || ''}`
+      : ''
     paintKeyTokens()
     clearForm(form)
     userRolePicker?.sync()
@@ -4941,12 +5027,36 @@ $('#user-table')?.addEventListener('click', async (event) => {
     }
     return
   }
+  const config = event.target.closest('[data-client-config]')
+  if (config) {
+    const username = config.dataset.clientUsername
+    if (!window.confirm(`为 ${username} 签发一把新的 API key 并生成 DSH / WorkBuddy 配置？旧 key 继续有效。`)) return
+    try {
+      const name = `${username}-client-${new Date().toISOString().slice(0, 10)}`
+      const result = await api('POST', `/api/users/${encodeURIComponent(config.dataset.clientConfig)}/keys`, { name })
+      state.keyToken = result.token
+      state.keyTokenLabel = result.key?.name || name
+      state.clientConfig = result.clientConfig || null
+      state.clientConfigTarget = `账号：${username} · API key：${result.key?.name || name}`
+      paintKeyTokens()
+      openClientConfig()
+      settingsNotice(`已为 ${username} 生成客户端配置，并签发新的 API key。`)
+      await refresh()
+    } catch (error) {
+      showError(error.message)
+    }
+    return
+  }
   const issue = event.target.closest('[data-issue-key]')
   if (issue) {
     try {
       const result = await api('POST', `/api/users/${encodeURIComponent(issue.dataset.issueKey)}/keys`, {})
       state.keyToken = result.token
       state.keyTokenLabel = result.key?.name || issue.dataset.issueName || ''
+      state.clientConfig = result.clientConfig || null
+      state.clientConfigTarget = result.clientConfig
+        ? `账号：${issue.dataset.issueName || ''} · API key：${result.key?.name || ''}`
+        : ''
       paintKeyTokens()
       settingsNotice(`已为 ${issue.dataset.issueName} 签发 API key。`)
       await refresh()
@@ -5037,6 +5147,11 @@ resetModal?.addEventListener('click', (event) => {
 
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return
+  const configModal = $('#client-config-modal')
+  if (configModal && !configModal.hidden) {
+    closeClientConfig()
+    return
+  }
   const assetForm = $('#asset-form-modal')
   if (assetForm && !assetForm.hidden) {
     closeAssetForm()
@@ -5169,28 +5284,34 @@ async function loadSession() {
 }
 
 let pollTimer
+// 登录/刷新页面后随机错开最多 5 秒，避免 500 个浏览器在同一秒开始轮询。
+let pollStagger = Math.random() * 5000
 /**
  * 轮询间隔按页面和任务状态自适应：隐藏标签页不访问接口，运行中的任务详情保持较快刷新，
  * 其余列表页降到 5 秒，避免 500 人在线时把轮询变成主要 QPS。
+ * 每个浏览器在基准间隔上随机 ±20%，同一批用户不会永远保持同一节奏。
  */
 function pollDelay() {
-  if (document.visibilityState === 'hidden') return 15000
-  if (state.view === 'overview') return 4000
-  if (state.view === 'approvals') return 3000
-  if (state.view === 'tasks' && state.task && ['queued', 'running', 'awaiting_approval'].includes(state.task.status)) {
-    return 1500
+  let base = 5000
+  if (document.visibilityState === 'hidden') base = 15000
+  else if (state.view === 'overview') base = 4000
+  else if (state.view === 'approvals') base = 3000
+  else if (state.view === 'tasks' && state.task && ['queued', 'running', 'awaiting_approval'].includes(state.task.status)) {
+    base = 1500
   }
-  return 5000
+  return Math.round(base * (0.8 + Math.random() * 0.4))
 }
 
-function schedulePoll() {
+function schedulePoll(first = false) {
   window.clearTimeout(pollTimer)
+  const delay = pollDelay() + (first ? pollStagger : 0)
+  pollStagger = 0
   pollTimer = window.setTimeout(async () => {
     if (document.visibilityState !== 'hidden' && Date.now() >= (state.pollPausedUntil || 0)) {
       await refresh()
     }
     schedulePoll()
-  }, pollDelay())
+  }, delay)
 }
 
 async function boot() {
@@ -5223,7 +5344,7 @@ async function boot() {
     void refresh({ force: true })
     schedulePoll()
   })
-  schedulePoll()
+  schedulePoll(true)
 }
 
 void boot()

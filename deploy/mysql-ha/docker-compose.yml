@@ -1,0 +1,100 @@
+# MySQL 8.4 主从 + HAProxy 写端点模板（手动故障切换）。
+# 平台只认 proxy 的 13306，不直连 primary/replica；复制、提升和回切步骤见 README.md。
+# 使用前：cp .env.example .env && chmod 600 .env，并把所有 change-me-* 换掉。
+name: aiops-mysql-ha
+
+x-mysql-common: &mysql-common
+  image: mysql:8.4
+  restart: unless-stopped
+  environment:
+    MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?在 .env 设置 MYSQL_ROOT_PASSWORD}
+    TZ: UTC
+  healthcheck:
+    test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+    interval: 5s
+    timeout: 3s
+    retries: 30
+
+services:
+  mysql-primary:
+    <<: *mysql-common
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?在 .env 设置 MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-aiops}
+      MYSQL_USER: ${MYSQL_USER:-aiops}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?在 .env 设置 MYSQL_PASSWORD}
+      MYSQL_REPL_PASSWORD: ${MYSQL_REPL_PASSWORD:?在 .env 设置 MYSQL_REPL_PASSWORD}
+      TZ: UTC
+    command:
+      - --server-id=1
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --gtid-mode=ON
+      - --enforce-gtid-consistency=ON
+      - --binlog-expire-logs-seconds=604800
+      - --sync-binlog=1
+      - --innodb-flush-log-at-trx-commit=1
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+    volumes:
+      - mysql-primary-data:/var/lib/mysql
+      - ./init-primary.sh:/docker-entrypoint-initdb.d/10-init-primary.sh:ro
+    ports:
+      - "127.0.0.1:${MYSQL_PRIMARY_PORT:-13307}:3306"
+
+  mysql-replica:
+    <<: *mysql-common
+    # 副本不配 MYSQL_DATABASE / MYSQL_USER：库和账号由 primary 通过复制带过来。
+    # read_only / super_read_only 不在命令行设置，避免阻塞首次初始化；
+    # 首次初始化结束时由 99 脚本持久化 read_only，replica-init 复制就绪后持久化 super_read_only。
+    command:
+      - --server-id=2
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --gtid-mode=ON
+      - --enforce-gtid-consistency=ON
+      - --binlog-expire-logs-seconds=604800
+      - --sync-binlog=1
+      - --innodb-flush-log-at-trx-commit=1
+      - --relay-log=relay-bin
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+    volumes:
+      - mysql-replica-data:/var/lib/mysql
+      - ./99-replica-read-only.sh:/docker-entrypoint-initdb.d/99-replica-read-only.sh:ro
+    ports:
+      - "127.0.0.1:${MYSQL_REPLICA_PORT:-13308}:3306"
+
+  # 一次性任务：副本初始化完成后建立 GTID 自动定位的复制关系。
+  # 已经配置过或副本已被提升为写节点时直接退出，不会覆盖现有角色。
+  replica-init:
+    image: mysql:8.4
+    restart: "no"
+    depends_on:
+      mysql-primary:
+        condition: service_healthy
+      mysql-replica:
+        condition: service_healthy
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?在 .env 设置 MYSQL_ROOT_PASSWORD}
+      MYSQL_REPL_PASSWORD: ${MYSQL_REPL_PASSWORD:?在 .env 设置 MYSQL_REPL_PASSWORD}
+      TZ: UTC
+    entrypoint: ["/bin/sh", "/init-replica.sh"]
+    volumes:
+      - ./init-replica.sh:/init-replica.sh:ro
+
+  # 平台的唯一数据库入口。只转发到 MYSQL_WRITER_HOST，不做读写分离，
+  # 避免故障切换后读到旧副本。切换写节点由 failover.sh 修改 .env 后重建本服务。
+  proxy:
+    image: haproxy:3.0-alpine
+    restart: unless-stopped
+    environment:
+      MYSQL_WRITER_HOST: ${MYSQL_WRITER_HOST:-mysql-primary}
+    ports:
+      - "127.0.0.1:${MYSQL_PROXY_PORT:-13306}:3306"
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+
+volumes:
+  mysql-primary-data:
+  mysql-replica-data:

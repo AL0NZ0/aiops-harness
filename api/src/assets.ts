@@ -1,5 +1,4 @@
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import path from 'node:path'
+import { FileJsonDocBackend, type JsonDocBackend } from './json-doc.ts'
 import {
   decryptFields,
   encryptFields,
@@ -85,7 +84,10 @@ export class AssetStore {
   private records: AssetRecord[] | undefined
   /** 写盘串行队列：批量操作会并发 upsert，不能共用一个临时文件互相覆盖。 */
   private writeChain: Promise<void> = Promise.resolve()
-  private tempSeq = 0
+  /** 文档版本：MySQL 模式下每次访问前比对，别的副本改过就从数据库重读。 */
+  private version = 0
+  /** 内存修改计数：后台重读期间发生过本地写入时丢弃这次重读，避免覆盖内存里的新值。 */
+  private revision = 0
   /** 首次加载只跑一次，并发调用共用同一个 Promise，避免后完成的加载覆盖已有修改。 */
   private loadPromise: Promise<void> | undefined
 
@@ -93,6 +95,7 @@ export class AssetStore {
     private readonly file: string | null,
     private readonly seed: AssetRecord[] = DEMO_ASSETS,
     private readonly codec: SecretCodec = plaintextCodec,
+    private readonly backend: JsonDocBackend = new FileJsonDocBackend(file),
   ) {}
 
   async list(): Promise<AssetRecord[]> {
@@ -108,6 +111,7 @@ export class AssetStore {
   async upsert(input: AssetRecord): Promise<AssetRecord> {
     const record = normalize(input)
     await this.load()
+    this.revision += 1
     if (record.sshJumpAsset) this.validateJump(record)
     const index = this.records!.findIndex((item) => item.name === record.name)
     const existing = index >= 0 ? this.records![index] : undefined
@@ -142,6 +146,7 @@ export class AssetStore {
 
   async remove(name: string): Promise<boolean> {
     await this.load()
+    this.revision += 1
     if (this.records!.some((item) => item.sshJumpAsset === name)) {
       throw new Error('该资产正被其他资产用作跳板机，请先解除引用')
     }
@@ -158,6 +163,7 @@ export class AssetStore {
   async trustHostKey(name: string, fingerprint: string, previousFingerprint?: string): Promise<AssetRecord> {
     const normalized = normalizeFingerprint(fingerprint)
     await this.load()
+    this.revision += 1
     const index = this.records!.findIndex((item) => item.name === name)
     if (index < 0) throw new Error('资产不存在')
     const current = this.records![index].sshHostKeyFingerprint
@@ -186,50 +192,53 @@ export class AssetStore {
     }
   }
 
-  private load(): Promise<void> {
-    this.loadPromise ??= this.loadRecords()
-    return this.loadPromise
+  private async load(): Promise<void> {
+    if (this.records === undefined) {
+      this.loadPromise ??= this.loadRecords()
+      this.loadPromise.catch(() => {
+        this.loadPromise = undefined
+      })
+      await this.loadPromise
+      return
+    }
+    if (!this.backend.shared) return
+    // 多副本共享存储：数据可能已被别的副本修改，版本变了就重新读。
+    const version = await this.backend.version()
+    if (version === this.version) return
+    const revision = this.revision
+    const before = this.version
+    const doc = await this.backend.read()
+    if (this.version !== before || this.revision !== revision) return
+    this.records = this.parse(doc.body)
+    this.version = doc.version
   }
 
   private async loadRecords(): Promise<void> {
-    if (this.records) return
-    if (!this.file) {
-      this.records = this.seed.map((item) => ({ ...item }))
-      return
-    }
-    let raw: string
-    try {
-      raw = await readFile(this.file, 'utf8')
-    } catch (error) {
-      if ((error as { code?: string }).code !== 'ENOENT') throw error
-      this.records = this.seed.map((item) => ({ ...item }))
-      return
-    }
-    const parsed: unknown = JSON.parse(raw)
-    const list = Array.isArray(parsed) ? parsed : Array.isArray((parsed as { assets?: unknown })?.assets) ? (parsed as { assets: unknown[] }).assets : []
-    this.records = list
-      .map((item) => (item && typeof item === 'object' && !Array.isArray(item) ? normalize(item as AssetRecord) : undefined))
-      .filter((item): item is AssetRecord => item !== undefined)
-      .map((item, index) => decryptFields(this.codec, item as unknown as Record<string, unknown>, SECRETS, `资产[${index}]`) as unknown as AssetRecord)
+    const doc = await this.backend.read()
+    this.version = doc.version
+    this.records = this.parse(doc.body)
     if (this.records.some((item) => hasPlaintextSecret(this.codec, item as unknown as Record<string, unknown>, SECRETS))) {
       await this.persist()
     }
   }
 
+  private parse(raw: string | null): AssetRecord[] {
+    if (raw === null) return this.seed.map((item) => ({ ...item }))
+    const parsed: unknown = JSON.parse(raw)
+    const list = Array.isArray(parsed) ? parsed : Array.isArray((parsed as { assets?: unknown })?.assets) ? (parsed as { assets: unknown[] }).assets : []
+    return list
+      .map((item) => (item && typeof item === 'object' && !Array.isArray(item) ? normalize(item as AssetRecord) : undefined))
+      .filter((item): item is AssetRecord => item !== undefined)
+      .map((item, index) => decryptFields(this.codec, item as unknown as Record<string, unknown>, SECRETS, `资产[${index}]`) as unknown as AssetRecord)
+  }
+
   private persist(): Promise<void> {
-    if (!this.file) return Promise.resolve()
-    const file = this.file
     const run = async (): Promise<void> => {
-      await mkdir(path.dirname(file), { recursive: true })
       // 串行执行时再取快照，保证最后落盘的一定是包含全部已完成修改的版本。
       const records = (this.records ?? []).map((item) =>
         encryptFields(this.codec, item as unknown as Record<string, unknown>, SECRETS),
       )
-      this.tempSeq += 1
-      const temp = `${file}.${process.pid}.${this.tempSeq}.tmp`
-      await writeFile(temp, JSON.stringify({ assets: records }, null, 2), { mode: 0o600 })
-      await rename(temp, file)
-      await chmod(file, 0o600)
+      this.version = await this.backend.write(JSON.stringify({ assets: records }, null, 2), this.version)
     }
     // 一次写入失败不能卡死后续写入：队列继续推进，错误仍然抛给当前调用方。
     const next = this.writeChain.then(run, run)

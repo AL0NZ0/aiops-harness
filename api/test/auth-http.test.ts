@@ -353,15 +353,24 @@ test('管理员可以创建仅 API key 的客户端账号，建号时签发 key�
     })
     assert.equal(created.status, 201)
     const body = await created.json() as {
-      user: { id: string; hasPassword: boolean }
+      user: { id: string; hasPassword: boolean; username: string }
       key: { id: string; userId: string; name: string; scopes: string[] }
       token: string
+      clientConfig: { baseUrl: string; mcpUrl: string; dsh: string; workbuddy: string; guide: string }
     }
     assert.equal(body.user.hasPassword, false)
     assert.equal(body.key.userId, body.user.id)
     assert.equal(body.key.name, 'dsh-agent')
     assert.ok(body.key.scopes.includes('tools:execute'))
     assert.match(body.token, /^aiops_/)
+    assert.equal(body.clientConfig.mcpUrl, `${body.clientConfig.baseUrl}/mcp`)
+    assert.match(body.clientConfig.dsh, new RegExp(`Bearer ${body.token}`))
+    assert.match(body.clientConfig.guide, /dsh-agent/)
+    const workbuddy = JSON.parse(body.clientConfig.workbuddy) as {
+      mcpServers: Record<string, { url: string; headers: Record<string, string> }>
+    }
+    assert.equal(workbuddy.mcpServers['aiops-harness']?.url, body.clientConfig.mcpUrl)
+    assert.equal(workbuddy.mcpServers['aiops-harness']?.headers.Authorization, `Bearer ${body.token}`)
 
     // 没有密码的账号不能走网页登录，只能用 key。
     assert.equal((await login(ctx.base, PASSWORD, 'agent')).status, 401)
@@ -385,8 +394,10 @@ test('管理员可以创建仅 API key 的客户端账号，建号时签发 key�
     // 已有账号可以后补签发 key。
     const issued = await write('POST', `/api/users/${body.user.id}/keys`, {})
     assert.equal(issued.status, 201)
-    const issuedBody = await issued.json() as { token: string }
+    const issuedBody = await issued.json() as { token: string; clientConfig: { dsh: string; workbuddy: string } }
     assert.match(issuedBody.token, /^aiops_/)
+    assert.match(issuedBody.clientConfig.dsh, new RegExp(`Bearer ${issuedBody.token}`))
+    assert.match(issuedBody.clientConfig.workbuddy, new RegExp(`Bearer ${issuedBody.token}`))
   } finally {
     await ctx.close()
   }
@@ -408,9 +419,15 @@ test('个人 API key 对本人可见，明文只返回一次，管理员可以�
       body: JSON.stringify({ name: 'dsh', scopes: ['tasks:read', 'tasks:write'] }),
     })
     assert.equal(created.status, 201)
-    const body = await created.json() as { key: { id: string; userId: string }; token: string }
+    const body = await created.json() as {
+      key: { id: string; userId: string }
+      token: string
+      clientConfig: { dsh: string; workbuddy: string }
+    }
     assert.equal(body.key.userId, ctx.user.id)
     assert.match(body.token, /^aiops_/)
+    assert.ok(body.clientConfig.dsh.includes(body.token))
+    assert.ok(body.clientConfig.workbuddy.includes(body.token))
 
     const listed = await fetch(`${ctx.base}/api/auth/keys`, { headers: { cookie: alice.cookie } })
     assert.equal(listed.status, 200)

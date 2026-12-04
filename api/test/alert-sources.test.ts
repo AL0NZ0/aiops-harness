@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import type { Server } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -13,6 +14,7 @@ import { McpServerStore } from '../src/mcp-servers.ts'
 import type { ChatModel } from '../src/model.ts'
 import { NotificationStore, type NotificationEvent } from '../src/notifications.ts'
 import { Platform } from '../src/platform.ts'
+import { RedisCoordinator } from '../src/redis.ts'
 import { SecretBox } from '../src/secret-box.ts'
 import { loadSkills } from '../src/skills.ts'
 import { MemoryStore } from '../src/store.ts'
@@ -55,6 +57,8 @@ async function boot(options: {
   alertMaxConcurrency?: number
   notifyTargets?: (webhookIds: string[], event: NotificationEvent) => void | Promise<Array<{ webhook: string; ok: boolean; error?: string }>>
   notifications?: NotificationStore
+  memoryStore?: MemoryStore
+  redis?: RedisCoordinator
 }) {
   const knowledge = new LocalKnowledgeProvider(knowledgeRoot)
   const skills = await loadSkills(skillsDir)
@@ -66,12 +70,13 @@ async function boot(options: {
     mcpStore: new McpServerStore(null, []),
     assets: new AssetStore(null),
     credentials: new CredentialStore(null),
-    store: new MemoryStore(),
+    store: options.memoryStore ?? new MemoryStore(),
     alertSources: options.store,
     publicUrl: 'https://aiops.example.com',
     ...(options.model ? { model: options.model } : {}),
     ...(options.alertMaxConcurrency !== undefined ? { alertMaxConcurrency: options.alertMaxConcurrency } : {}),
     ...(options.notifyTargets ? { notifyTargets: options.notifyTargets } : {}),
+    ...(options.redis ? { redis: options.redis } : {}),
   })
   const server = createServer(platform, {
     internalToken: 'test-token',
@@ -471,6 +476,58 @@ test('告警并发超限直接忽略，恢复后会继续接收', async () => {
     await ctx.platform.waitUntil(third.body.taskId as string, (item) => item.status === 'succeeded')
   } finally {
     await ctx.close()
+    await cleanup()
+  }
+})
+
+test('配 Redis 时告警去重和并发槽跨副本共享', {
+  skip: process.env.AIOPS_TEST_REDIS_URL ? false : '未设置 AIOPS_TEST_REDIS_URL',
+}, async () => {
+  const url = process.env.AIOPS_TEST_REDIS_URL
+  if (!url) return
+  const { dir, cleanup } = await tempDir()
+  const store = new AlertSourceStore(path.join(dir, 'alert-sources.json'))
+  const one = await store.create({ name: 'prod-a', format: 'nightingale', actorId: 'alice' })
+  const two = await store.create({ name: 'prod-b', format: 'nightingale', actorId: 'alice' })
+  const config = {
+    url,
+    prefix: `aiops-test:${randomUUID().slice(0, 8)}:`,
+    required: true,
+    connectTimeoutMs: 1_000,
+    commandTimeoutMs: 1_000,
+  }
+  const redisA = new RedisCoordinator(config)
+  const redisB = new RedisCoordinator(config)
+  assert.equal(await redisA.connect(), true)
+  assert.equal(await redisB.connect(), true)
+  const memoryStore = new MemoryStore()
+  const a = await boot({ store, model: slowModel(800), alertMaxConcurrency: 1, memoryStore, redis: redisA })
+  const b = await boot({ store, model: slowModel(10), alertMaxConcurrency: 1, memoryStore, redis: redisB })
+  try {
+    const first = await hook(a.base, one.source.id, one.token, nightingalePayload({ hash: 'cross-a' }))
+    assert.equal(first.body.accepted, true)
+    // 另一个副本看到同一个全局槽位已满。
+    const second = await hook(b.base, two.source.id, two.token, nightingalePayload({ hash: 'cross-b' }))
+    assert.equal(second.body.accepted, false)
+    assert.equal(second.body.reason, 'capacity')
+    // 同一 fingerprint 跨副本也按冷却去重。
+    const duplicate = await hook(b.base, one.source.id, one.token, nightingalePayload({ hash: 'cross-a' }))
+    assert.equal(duplicate.body.accepted, false)
+    assert.equal(duplicate.body.reason, 'duplicate')
+    // 第一个任务结束后槽位释放，另一个副本可以接着接收。
+    await a.platform.waitUntil(first.body.taskId as string, (item) => item.status === 'succeeded')
+    let admitted: { accepted?: boolean } = {}
+    for (let index = 0; index < 40 && admitted.accepted !== true; index += 1) {
+      const retry = await hook(b.base, two.source.id, two.token, nightingalePayload({ hash: 'cross-b' }))
+      admitted = retry.body
+      if (admitted.accepted !== true) await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    assert.equal(admitted.accepted, true)
+  } finally {
+    await a.close()
+    await b.close()
+    await redisA.close()
+    await redisB.close()
     await cleanup()
   }
 })

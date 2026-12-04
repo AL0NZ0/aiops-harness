@@ -4,8 +4,9 @@ metadata:
   name: aiops
   namespace: aiops
 spec:
-  # 清单固定单副本：RWO PVC 不能多挂，任务 runner 和 /mcp 会话也不跨实例。
-  # 多副本需共享存储 + AIOPS_INSTANCE_ID + 粘性会话。
+  # 根清单固定单副本：RWO PVC 不能多挂。多副本用 overlays/multi-replica/，
+  # 前提是 RWX 存储、外部 MySQL/Redis（或至少接受单点）和每个副本唯一的 AIOPS_INSTANCE_ID。
+  # /mcp 会话已落 MySQL，多副本不再需要粘性。
   replicas: 1
   strategy:
     type: Recreate
@@ -17,6 +18,7 @@ spec:
       labels:
         app: aiops
     spec:
+      # 必须大于 AIOPS_TASK_DRAIN_MS（默认 15000 毫秒）；worker 停机要先排空再退出。
       terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
@@ -28,7 +30,7 @@ spec:
       containers:
         - name: aiops
           # 推到集群能拉的仓库后替换成实际地址；用不可变 tag 或 digest，不要用 latest。
-          image: aiops-harness:v0.1.0
+          image: aiops-harness:v0.4.12
           imagePullPolicy: IfNotPresent
           envFrom:
             - secretRef:
@@ -69,9 +71,39 @@ spec:
               value: "60000"
             # 单进程连接池和排队上限；扩副本时按「副本数 × 池大小」核对 MySQL max_connections。
             - name: AIOPS_DB_POOL_SIZE
-              value: "20"
+              value: "50"
             - name: AIOPS_DB_QUEUE_LIMIT
-              value: "100"
+              value: "500"
+            # GET 列表短缓存，默认关闭；按压测结果再打开。
+            - name: AIOPS_HTTP_CACHE_MS
+              value: "0"
+            # 多副本共享限流和会话吊销；Redis 故障时默认降级为单副本语义。
+            # 多副本部署时改为 AIOPS_REDIS_REQUIRED=1，让 /ready 在 Redis 不可用时摘流量。
+            - name: AIOPS_REDIS_HOST
+              value: redis
+            - name: AIOPS_REDIS_PORT
+              value: "6379"
+            - name: AIOPS_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: aiops-secrets, key: AIOPS_REDIS_PASSWORD }
+            - name: AIOPS_REDIS_REQUIRED
+              value: "0"
+            - name: AIOPS_REDIS_PREFIX
+              value: "aiops:"
+            # 持久化任务队列：任务落 MySQL 后由 worker 原子领取；多副本时每个副本都消费。
+            - name: AIOPS_TASK_QUEUE
+              value: "1"
+            - name: AIOPS_TASK_WORKER_CONCURRENCY
+              value: "8"
+            - name: AIOPS_TASK_QUEUE_POLL_MS
+              value: "1000"
+            # 单副本保持 all：HTTP 和任务同进程。拆独立 worker 时复制本 Deployment，
+            # 去掉 Service/probe，改成 worker，并给两边设置唯一 AIOPS_INSTANCE_ID（POD_NAME）。
+            - name: AIOPS_ROLE
+              value: "all"
+            # 多副本配置同步（MCP 连接、工具策略）默认 10 秒；单副本也无害。
+            - name: AIOPS_CONFIG_SYNC_MS
+              value: "10000"
           ports:
             - name: http
               containerPort: 8787

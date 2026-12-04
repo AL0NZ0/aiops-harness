@@ -1,0 +1,17 @@
+# 多副本必须共用同一个 data 卷，知识库和 secret.key 才能保持一致。
+# 把 storageClassName 换成集群里支持 ReadWriteMany 的 StorageClass：
+#   - NFS CSI / nfs-subdir-external-provisioner
+#   - 阿里云 OSS CSI（ossfs，建议开启挂载缓存）
+#   - 静态 NFS PV（storageClassName: "" 并手工创建 PV）
+# 已有 RWO PVC 不能原地改成 RWX，需要先停平台、备份 data/、删旧 PVC 再重建。
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: aiops-data
+  namespace: aiops
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: replace-with-rwx-storageclass
+  resources:
+    requests:
+      storage: 5Gi

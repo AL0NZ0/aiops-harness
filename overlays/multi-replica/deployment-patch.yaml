@@ -1,0 +1,45 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aiops
+  namespace: aiops
+spec:
+  replicas: 2
+  # 逐个替换，至少保留一个可读副本；配合 pdb.yaml 限制主动驱逐。
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    spec:
+      # 必须大于 AIOPS_TASK_DRAIN_MS（默认 15000 毫秒）；API 不跑任务，但保留同样的退出余量。
+      terminationGracePeriodSeconds: 60
+      # 尽量把 API 副本分散到不同节点；单节点环境（不能调度）仍然允许启动。
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: aiops
+      containers:
+        - name: aiops
+          env:
+            # API 只接 HTTP，任务交给 aiops-worker；两边共用同一个 MySQL 队列。
+            - name: AIOPS_ROLE
+              value: api
+            # 每个 Pod 唯一，启动回收只处理自己 runnerId 的任务。
+            - name: AIOPS_INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            # 多副本必须强依赖 Redis，故障时 /ready 摘流量，告警回调返回 503。
+            - name: AIOPS_REDIS_REQUIRED
+              value: "1"
+            # 2 API × 25 + 2 worker × 25 = 100 个连接；MySQL max_connections 要留出余量。
+            - name: AIOPS_DB_POOL_SIZE
+              value: "25"
+            # 共享知识库挂载点；换存储时只改 PVC 和这里。
+            - name: AIOPS_KNOWLEDGE_ROOT
+              value: /app/data/knowledge

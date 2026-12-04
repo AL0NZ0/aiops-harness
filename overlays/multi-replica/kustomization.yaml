@@ -1,0 +1,16 @@
+# 多副本叠加层：API 2 副本 + 任务 worker 2 副本。
+# 前提：aiops-data 换成支持 ReadWriteMany 的 StorageClass（NFS/OSS CSI/静态 PV），
+# 所有副本共用同一个知识库目录；MySQL 和 Redis 已就绪。
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: aiops
+resources:
+  - ../../deploy
+  - worker.yaml
+  - pdb.yaml
+patches:
+  - path: deployment-patch.yaml
+  - path: pvc-rwx-patch.yaml
+images:
+  - name: aiops-harness
+    newTag: v0.4.12

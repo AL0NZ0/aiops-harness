@@ -1,4 +1,5 @@
-import { mkdir, readdir, readFile, unlink, writeFile } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
+import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type {
   KnowledgeDocument,
@@ -19,10 +20,26 @@ interface LocalDoc {
 
 const SNIPPET = 180
 
+export interface LocalKnowledgeOptions {
+  /**
+   * 其他副本改了共享目录后，本进程多久重新核对一次文件签名。
+   * 多副本挂同一个 RWX/PV 时靠它看到别人的修改，默认 1 秒；0 表示每次读取都核对。
+   */
+  refreshMs?: number
+  now?: () => number
+}
+
 export class LocalKnowledgeProvider implements KnowledgeProvider, KnowledgeManager {
   private docs: LocalDoc[] | undefined
+  private signature: string | undefined
+  private lastCheck = 0
+  private readonly refreshMs: number
+  private readonly now: () => number
 
-  constructor(private readonly root: string) {}
+  constructor(private readonly root: string, options: LocalKnowledgeOptions = {}) {
+    this.refreshMs = Math.max(0, options.refreshMs ?? 1_000)
+    this.now = options.now ?? Date.now
+  }
 
   async search(query: string, topK: number, actorId: string): Promise<KnowledgeHit[]> {
     const docs = await this.load()
@@ -66,8 +83,17 @@ export class LocalKnowledgeProvider implements KnowledgeProvider, KnowledgeManag
   async saveDocument(input: KnowledgeDocumentInput): Promise<void> {
     const doc = normalizeDocument(input)
     await mkdir(this.root, { recursive: true })
-    await writeFile(path.join(this.root, `${doc.id}.md`), renderDocument(doc))
-    this.docs = undefined
+    const target = path.join(this.root, `${doc.id}.md`)
+    // 先写同目录临时文件再原子 rename，其他副本/读者不会看到写了一半的文档。
+    const temp = path.join(this.root, `.${doc.id}.${randomBytes(6).toString('hex')}.tmp`)
+    try {
+      await writeFile(temp, renderDocument(doc), { mode: 0o644 })
+      await rename(temp, target)
+    } catch (error) {
+      await unlink(temp).catch(() => undefined)
+      throw error
+    }
+    this.invalidate()
   }
 
   async deleteDocument(id: string): Promise<boolean> {
@@ -78,18 +104,60 @@ export class LocalKnowledgeProvider implements KnowledgeProvider, KnowledgeManag
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
       throw error
     }
-    this.docs = undefined
+    this.invalidate()
     return true
   }
 
+  private invalidate(): void {
+    this.docs = undefined
+    this.signature = undefined
+    this.lastCheck = 0
+  }
+
   private async load(): Promise<LocalDoc[]> {
-    if (this.docs) return this.docs
-    const entries = await readdir(this.root, { withFileTypes: true })
+    const now = this.now()
+    // 多副本共用同一个目录时，进程内缓存最多保留 refreshMs，之后用文件签名判断是否变化。
+    if (this.docs && now - this.lastCheck < this.refreshMs) return this.docs
+    this.lastCheck = now
+    let entries
+    try {
+      entries = await readdir(this.root, { withFileTypes: true })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.docs = []
+        this.signature = ''
+        return this.docs
+      }
+      throw error
+    }
+    const names = entries.filter((entry) => entry.isFile() && entry.name.endsWith('.md')).map((entry) => entry.name).sort()
+    const stats = await Promise.all(names.map(async (name) => {
+      try {
+        return await stat(path.join(this.root, name))
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+        throw error
+      }
+    }))
+    const signature = names
+      .map((name, index) => {
+        const value = stats[index]
+        return value ? `${name}:${value.mtimeMs}:${value.size}` : `${name}:missing`
+      })
+      .join('|')
+    if (this.docs && signature === this.signature) return this.docs
     const docs: LocalDoc[] = []
-    for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith('.md')) continue
-      const raw = await readFile(path.join(this.root, entry.name), 'utf8')
-      docs.push(parseDoc(entry.name, raw))
+    for (const [index, name] of names.entries()) {
+      if (!stats[index]) continue
+      let raw: string
+      try {
+        raw = await readFile(path.join(this.root, name), 'utf8')
+      } catch (error) {
+        // 文件在这两次调用之间被别的副本删掉，按不存在处理。
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+        throw error
+      }
+      docs.push(parseDoc(name, raw))
     }
     const ids = new Set<string>()
     for (const doc of docs) {
@@ -97,6 +165,7 @@ export class LocalKnowledgeProvider implements KnowledgeProvider, KnowledgeManag
       ids.add(doc.id)
     }
     this.docs = docs
+    this.signature = signature
     return docs
   }
 }

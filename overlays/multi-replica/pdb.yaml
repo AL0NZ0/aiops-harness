@@ -1,0 +1,23 @@
+# 节点排空/升级时至少保留一个 API 副本可读。
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: aiops
+  namespace: aiops
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: aiops
+---
+# 至少保留一个 worker 消费队列；被驱逐 worker 的运行中任务由停机收尾或孤儿回收处理。
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: aiops-worker
+  namespace: aiops
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: aiops-worker

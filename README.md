@@ -2,21 +2,23 @@
 
 AIOps Harness 面向运维场景的轻量 AIOps 扩展层。它不 fork、不重写 DeepSeek Harness（DSH）或任何 Agent 引擎，也不把业务状态塞进引擎目录；DSH 负责推理、工具调用和会话，本仓库补上知识库、上游 MCP 接入、任务 API、变更审批、审计、资产/SSH 凭证和 Web 控制台。
 
-> 当前版本 `0.1.0`，默认单实例部署，主要用于本机、团队内网和 K8s 单副本。审批结果、登录限速和后台清理已支持多实例共享 MySQL，但任务 runner 和 `/mcp` 会话不跨实例。真实生产写操作需要额外接入具备最小权限的 MCP server，并经过人工审批。
+> 当前版本 `0.4.12`，默认单实例部署，支持 Docker Compose 拆分 api/worker 和 K8s 多副本（`overlays/multi-replica/`）。审批结果、登录限速、后台清理、`/mcp` 会话、持久化任务队列和七份运行配置都走 MySQL：任务由任意副本的 worker 原子领取，配置按版本号跨副本刷新，`/mcp` 会话不需要粘性，副本重启后未开始的任务和会话都能继续。后台资产探测和健康通知用 MySQL 租约选主，不会多副本重复发送。配置 Redis 后，HTTP 限流计数、会话/API key 吊销广播、运行中模型增量和告警去重/频率/并发槽也跨副本共享；Redis 故障时自动退回本机实现（强依赖模式下告警回调按 503 让监控重试），平台继续服务。0.4.9 起 worker 写执行实例心跳：进程正常停止会先排空再中止，崩溃/失联实例的运行中任务由主副本在心跳过期后回收；MySQL 瞬时故障统一 503 + `Retry-After`，Redis 支持 Sentinel 故障切换。真实生产写操作需要额外接入具备最小权限的 MCP server，并经过人工审批。
 
 ## 核心能力
 
 - **任务与过程留痕**：网页、`POST /api/tasks` 和 `/api/v1` 建任务；每次工具调用、模型轮次、审批和最终结论都有事件与审计。
+- **持久化任务队列**：`AIOPS_TASK_QUEUE=1`（docker-compose 和 K8s 默认开启）时平台任务先落 MySQL，由每个副本的 worker 用 `SELECT ... FOR UPDATE SKIP LOCKED` 原子领取；重启后 `queued` 任务继续执行，等待审批的任务不占 worker 并发，外部 DSH/API 任务永不进平台队列。`AIOPS_ROLE=api|worker` 可把 HTTP 和任务执行拆成两个进程，`all` 保持单进程。
+- **运行配置共享**：资产、凭证、MCP、模型 provider、通知、告警接入源、工具风险策略改存 MySQL `documents` 表（整文档版本号 CAS），首次启动自动导入旧 `data/*.json`；多副本改同一份数据，读取时按版本号自动刷新。知识文档和 `secret.key` 仍在 `data/`，多副本挂同一个 RWX 目录；本地知识写入是原子 rename，其他副本 1 秒内可见。
 - **只读放行、变更审批**：所有工具只能经过 ToolBroker。只读工具自动执行；`risk: mutate` 必须先创建审批，审批人不能批准自己名下的变更，一个审批只能消费一次。
 - **两种任务执行器**：配置 OpenAI 兼容 provider 后，网页/`POST /api/tasks` 由平台自己的有限步模型循环执行；没有模型配置时退回 Skill `playbook.json` 的知识检索。外部 DSH/WorkBuddy 任务由调用方自己推理和执行，平台只提供任务、工具、审批 API。
 - **上游 MCP 统一接入**：K8s、VictoriaMetrics、Elasticsearch 等外部系统都通过 Streamable HTTP MCP 接入，工具注册为 `mcp.<server>.<tool>`；支持可选 `Authorization` 等 header 和 `${ENV_NAME}` 环境变量占位，token 加密落盘、接口不回显。
 - **MCP 健康巡检**：启动后立即探测，默认每 30 秒执行 `initialize` + `tools/list`；连续失败 3 次摘除该 server 的工具，恢复后自动注册。上游工具集变化时要求人工复核风险分类。
-- **账号与审计**：`AIOPS_AUTH=local` 时提供 scrypt 密码、MySQL 用户/会话/API key、HttpOnly Cookie + CSRF、角色 `viewer/operator/approver/auditor/admin`、登录限速和安全事件；不启用账号时保留本机 `x-actor-id` 自报头模式。
+- **账号与审计**：`AIOPS_AUTH=local` 时提供 scrypt 密码、MySQL 用户/会话/API key、HttpOnly Cookie + CSRF、角色 `viewer/operator/approver/auditor/admin`、登录限速和安全事件；建号或签发 key 后可直接生成可转发的 DSH / WorkBuddy 客户端配置（含平台地址、YAML/JSON 和验证命令），不用手工拼 token。不启用账号时保留本机 `x-actor-id` 自报头模式。
 - **敏感数据保护**：`data/` 下的资产、凭证、MCP headers、模型 provider key、通知 webhook URL/钉钉加签密钥用 AES-256-GCM（`enc:v1:`）加密；API、页面、事件、日志和审计不返回明文。
 - **SSH 高风险能力**：`ssh.test` / `ssh.read` / `ssh.logs` 只读直接执行，`ssh.exec` 必须审批；`ssh.read` 只跑精确白名单里的系统诊断命令（按 token 校验、不经过 shell），`ssh.logs` 只读资产上由管理员声明的 `sshReadPaths` 并校验软链真实路径。资产绑定独立凭证，密码和私钥互斥，强制 SSH host key 指纹校验，指纹只能由管理员信任；资产页「测试连接」会真实登录一次验证凭据、指纹和跳板机链路，不执行命令；支持最多 4 层跳板机（direct-tcpip）和 known_hosts 导入（默认预检、不覆盖已信任指纹）。
 - **模型调用增强**：provider 默认 SSE 流式输出，网页能看到节流后的实时增量；429/5xx/超时按指数退避重试；累计 token 用量并按配置单价估算成本。
-- **通用限流**：API/MCP 按客户端 IP、写请求按账号、登录按 IP 分别限流，超限 429 + `Retry-After`，进程内计数；多副本需要前置网关做全局配额。
-- **部署与备份**：多阶段 Docker 镜像、非 root + 只读根文件系统、Docker Compose、K8s 简化清单、加密备份/恢复脚本和 K8s CronJob。
+- **通用限流**：API/MCP 认证后按账号、未认证按客户端 IP，写请求再按账号、登录按 IP 分别限流，超限 429 + `Retry-After`；配置 Redis 时多副本共享计数，Redis 不可用时退回进程内计数。已验证会话和 API key 默认缓存 3 秒，减少每请求的认证查询；吊销事件通过 Redis 立即广播到所有副本。
+- **部署与备份**：多阶段 Docker 镜像、非 root + 只读根文件系统、Docker Compose、K8s 单副本清单和多副本 overlay、加密备份/恢复脚本和 K8s CronJob。
 - **告警接入**：夜莺 v6（单规则回调/全局 Webhook）和 Alertmanager 推告警到 `/api/hooks/alerts/<sourceId>`，平台按严重级别阈值自动发起**只读**排查（不暴露变更工具、不产生审批），结果回推指定通知渠道或留在平台任务页；接入源 Token 只存 SHA-256。
 - **可观测性**：`/health`、`/ready`、Prometheus `/metrics`、JSON 日志、安全事件和可选通知（钉钉/企业微信/通用 webhook）。
 
@@ -66,9 +68,10 @@ curl http://127.0.0.1:8787/ready
 `.env` 里几个必改项：
 
 - `MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD`：改成随机强密码。
+- `AIOPS_REDIS_PASSWORD`：compose 内 Redis 的密码，改成随机强密码；不发布宿主机端口。
 - `AIOPS_UID` / `AIOPS_GID`：填宿主机当前用户，用 `id -u`、`id -g` 获取。`data/` 是绑定挂载，容器用户必须和宿主机属主一致，否则读不了 0600 文件。
 - `AIOPS_ADMIN_USERNAME` / `AIOPS_ADMIN_PASSWORD`：空库首次启动时创建管理员；登录后立即改密，并从 `.env` 移除初始密码。
-- `AIOPS_PUBLIC_URL`：审批通知深链和告警回调的基地址。本机用默认值；反向代理或域名访问时改成外部可访问地址。
+- `AIOPS_PUBLIC_URL`：审批通知深链、告警回调和客户端配置（DSH/WorkBuddy）的基地址。本机用默认值；反向代理或域名访问时改成外部可访问地址。
 
 启动完成后：
 
@@ -78,13 +81,13 @@ curl -s http://127.0.0.1:8787/health
 curl -s http://127.0.0.1:8787/ready
 ```
 
-`/health` 只表示进程活着，`/ready` 会检查 MySQL。浏览器打开 <http://127.0.0.1:8787> 登录控制台。
+`/health` 只表示进程活着，`/ready` 会检查 MySQL；配置了 Redis 且 `AIOPS_REDIS_REQUIRED=1` 时也检查 Redis。浏览器打开 <http://127.0.0.1:8787> 登录控制台。
 
 数据位置：
 
-- MySQL 数据：Docker named volume `aiops-mysql-data`（生产建议配好备份）。
-- 平台运行数据：宿主机 `./data/`，包括资产、凭证、MCP 配置、通知、知识文档、模型 provider 和 `data/secret.key`。
-- `config/*.json` 只在对应 `data/*.json` 不存在时作为种子；已有数据不会被启动覆盖。
+- MySQL 数据：Docker named volume `aiops-mysql-data`（生产建议配好备份），包含任务、账号、审计和七份运行配置（`documents` 表）。
+- 平台运行数据：宿主机 `./data/`，包括知识文档和 `data/secret.key`；资产、凭证、MCP、通知、模型 provider、告警源、工具策略首次启动会从这里的旧 JSON 导入 MySQL，之后以 `documents` 表为准。
+- `config/*.json` 只在 MySQL 和 `data/*.json` 都没有对应数据时作为种子；已有数据不会被启动覆盖。
 
 停止服务但保留数据：
 
@@ -125,6 +128,9 @@ npm run start:prod
 | --- | --- | --- |
 | 数据库 | `AIOPS_DB_HOST` / `PORT` / `USER` / `PASSWORD` / `NAME` | 平台必须能连 MySQL；Compose 内会覆盖成 `mysql:3306` |
 | 容器 | `AIOPS_UID` / `AIOPS_GID` | 必须与宿主机 `data/` 属主一致 |
+| 角色 | `AIOPS_ROLE` / `AIOPS_INSTANCE_ID` / `AIOPS_CONFIG_SYNC_MS` | `all`（默认）/`api`/`worker` 进程角色；多副本唯一实例号；配置同步轮询默认 10 秒 |
+| 任务连续性 | `AIOPS_RUNNER_HEARTBEAT_MS` / `AIOPS_RUNNER_STALE_MS` / `AIOPS_ORPHAN_REAP_MS` / `AIOPS_TASK_DRAIN_MS` | worker 心跳 10 秒、60 秒判失联、15 秒扫一次孤儿任务；停机排空默认 15 秒，超时任务标失败 |
+| Redis 高可用 | `AIOPS_REDIS_SENTINELS` / `AIOPS_REDIS_SENTINEL_NAME` | 配置后跟随 Sentinel master 切换，优先于单实例 URL/HOST |
 | 账号 | `AIOPS_AUTH=local` | 启用本地账号、API key 和权限；不设置则是 header 模式 |
 | 管理员 | `AIOPS_ADMIN_USERNAME` / `AIOPS_ADMIN_PASSWORD` | 空库 bootstrap，仅首次启动需要 |
 | 加密 | `AIOPS_SECRET_KEY` 或 `data/secret.key` | 丢失后已加密凭证无法恢复 |
@@ -151,7 +157,7 @@ AIOPS_ADMIN_USERNAME=admin
 AIOPS_ADMIN_PASSWORD='至少12位的初始密码'
 ```
 
-空库首次启动会创建管理员并标记需要改密；之后在「账号 → 用户管理」建用户，在「账号 → API Key」创建或轮换 key。token 只回显一次，数据库只存 SHA-256；轮换会签发同 scope 的新 key 并吊销旧 key。
+空库首次启动会创建管理员并标记需要改密；之后在「账号 → 用户管理」建用户，在「账号 → API Key」创建或轮换 key。token 只回显一次，数据库只存 SHA-256；轮换会签发同 scope 的新 key 并吊销旧 key。建号或签发 key 后可以点「生成 DSH / WorkBuddy 配置」，直接复制包含 token、平台地址和验证命令的完整说明发给使用者；用户表的「生成配置」会为该账号新签一把 key。
 
 | 角色 | 能力 |
 | --- | --- |
@@ -240,7 +246,7 @@ POST https://aiops.example.com/mcp
 Authorization: Bearer aiops_xxx
 ```
 
-stdin 代理和远程 `/mcp` 共用 `extensions/mcp/src/agent.ts` 的会话逻辑、工具和审批规则。`/mcp` 会话保存在进程内存（30 分钟 TTL，最多 100 个），所以只支持单副本或粘性会话。DSH 的变更审批通过后平台自动 resume（外部任务没有本地 runner）；网页任务由本地 runner 自己续跑。
+stdin 代理和远程 `/mcp` 共用 `extensions/mcp/src/agent.ts` 的会话逻辑、工具和审批规则。`/mcp` 会话状态存 `mcp_sessions` 表（没有 MySQL 时退回进程内存），默认 12 小时 TTL、最多 200 个，多副本不需要粘性会话，平台重启后可以继续用同一个 `Mcp-Session-Id`。DSH 的变更审批通过后平台自动 resume（外部任务没有本地 runner）；网页任务由本地 runner 自己续跑。
 
 ## API 示例
 
@@ -298,7 +304,9 @@ kubectl apply -f /tmp/aiops-secret.yaml
 kubectl apply -k deploy/
 ```
 
-当前清单是简化版：平台和 MySQL 各 1 副本，只有平台建 Ingress，MCP 和 MySQL 的 ClusterIP 在集群内可达；不做 NetworkPolicy、mTLS 和认证代理。平台和上游 MCP 之间靠 header token 认证。多副本运行时每个副本要设置唯一 `AIOPS_INSTANCE_ID`，`/mcp` 需要粘性会话，任务 runner 不跨实例迁移；审批轮询、登录限速和后台清理已经共享 MySQL。RWO PVC 仍不能多挂。
+`deploy/` 根清单仍是单副本、`AIOPS_ROLE=all`；多副本用 `overlays/multi-replica/`（API 2 副本 + worker 2 副本，两组 PDB 各至少保留 1 个，`topologySpreadConstraints` 尽量跨节点），前提是 `aiops-data` 换成支持 ReadWriteMany 的 NFS/OSS/PV 存储类。所有副本 `AIOPS_INSTANCE_ID` 来自 Pod 名、`AIOPS_REDIS_REQUIRED=1`；审批轮询、登录限速、后台清理、`/mcp` 会话、七份运行配置和资产探测结果共享 MySQL，限流、吊销、实时增量和告警协调共享 Redis，后台探测和健康通知由租约选出的主副本执行。worker 写 `task_runners` 心跳，正常停机先排空；崩溃或失联实例的运行中任务由主副本在心跳过期后标失败，queued 任务继续由其它 worker 领取。只有平台建 Ingress，MCP、MySQL 和 Redis 的 ClusterIP 在集群内可达；不做 NetworkPolicy、mTLS 和认证代理。MySQL/Redis 自身高可用由外部提供（托管故障切换、MGR、Sentinel）。
+
+多副本的存储、滚动升级和外部 MySQL/Redis 接法见 [deploy/k8s/README.md](deploy/k8s/README.md)；自建 MySQL 主从用 [deploy/mysql-ha/](deploy/mysql-ha/README.md) 的手动切换模板，托管 MySQL/Redis 直接填故障切换端点或 Sentinel 地址。多副本只保护无状态层，数据库和 Redis 的单点仍要外部解决。
 
 生产请固定不可变镜像 tag，不要依赖 `latest`；MCP 和平台之间使用独立 token，并给上游 MCP 配置最小权限账号。详见 [deploy/k8s/README.md](deploy/k8s/README.md)。
 
@@ -336,7 +344,7 @@ BACKUP_PASSPHRASE='强口令' \
 ## 测试与开发约定
 
 ```sh
-npm test                 # 139 个用例；带 .env 时 MySQL 集成测试会实跑，否则跳过
+npm test                 # 220 个用例；带 .env 时 MySQL 集成测试会实跑，否则跳过
 npm run typecheck
 node --check web/app.js
 npm run build            # 产出 dist/，供 Docker 镜像使用
@@ -355,7 +363,7 @@ extensions/mcp/          stdio MCP 代理（给 DSH）
 extensions/aiops-skills/ SKILL.md + playbook.json
 web/                     控制台：index.html、app.css、app.js、login
 config/                  种子配置
-data/                    运行时权威数据（gitignored，0600）
+data/                    知识库、secret.key 和旧 JSON（gitignored，0600）
 docs/                    使用手册和 OpenAPI
 deploy/                  Dockerfile、Compose、K8s 清单、备份/恢复脚本
 harness/                 只放 DSH 接入说明，不放引擎源码
@@ -363,7 +371,8 @@ harness/                 只放 DSH 接入说明，不放引擎源码
 
 ## 当前边界
 
-- 多实例：审批结果、登录限速和清理锁已共享 MySQL；通用限流、模型流式增量和 token 成本统计是进程内的；任务执行不迁移，`/mcp` 会话需要粘性，K8s 清单默认单副本。
+- 多实例：审批结果、登录限速、清理锁、`/mcp` 会话、运行配置和资产探测结果已共享 MySQL；通用限流、会话吊销广播、运行中模型增量和告警去重/频率/并发槽已支持 Redis（未配置或 Redis 故障时退回进程内，强依赖模式下告警回调返回 503）；Redis Sentinel 可跟随 master 切换；知识库写入已支持共享目录（原子 rename，跨副本 1 秒刷新）；token 成本统计仍是进程内的；任务执行不迁移，执行进程消失后由心跳超时回收把任务标失败，不会自动续跑；MySQL/Redis 自身的高可用仍需外部提供。K8s 根清单默认单副本，多副本用 `overlays/multi-replica/`。
+- 运行配置存 MySQL 后，旧版本回滚前必须先把 `documents` 表导回 `data/*.json`，否则旧版本读到导入前的快照。
 - MCP 巡检只做 `initialize` + `tools/list`，不调用 `tools/call`；server 暴露但实际不可用的工具发现不了。
 - 只有本地账号，不接 LDAP/OIDC/SAML；强制改密只拦截网页会话，不影响 API key。
 - K8s 没有网络隔离和 mTLS；MCP 认证依赖上游自身校验。

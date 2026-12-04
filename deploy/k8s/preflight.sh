@@ -17,6 +17,7 @@ EOF
 fi
 
 ok() { printf 'ok   %s\n' "$*"; }
+warn() { printf 'warn %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*" >&2; errors=$((errors + 1)); }
 
 secret_value() {
@@ -113,6 +114,7 @@ check_required aiops-secrets MCP_K8S_TOKEN
 check_required aiops-secrets MCP_VM_TOKEN
 check_required aiops-secrets MCP_ES_TOKEN
 check_required aiops-secrets AIOPS_METRICS_TOKEN
+check_required aiops-secrets AIOPS_REDIS_PASSWORD
 
 check_required mysql-secrets MYSQL_ROOT_PASSWORD
 check_required mysql-secrets MYSQL_USER
@@ -122,6 +124,7 @@ check_required mysql-secrets MYSQL_DATABASE
 check_length aiops-secrets AIOPS_ADMIN_PASSWORD 12
 check_length aiops-secrets AIOPS_INTERNAL_TOKEN 16
 check_length aiops-secrets AIOPS_METRICS_TOKEN 16
+check_length aiops-secrets AIOPS_REDIS_PASSWORD 16
 check_length aiops-secrets BACKUP_PASSPHRASE 12
 check_length mysql-secrets MYSQL_ROOT_PASSWORD 12
 check_length mysql-secrets MYSQL_PASSWORD 12
@@ -196,12 +199,106 @@ if kubectl --context "$CONTEXT" -n "$NAMESPACE" get deploy aiops >/dev/null 2>&1
   for key in AIOPS_TLS_CERT_FILE AIOPS_TLS_KEY_FILE; do
     if value=$(secret_value aiops-secrets "$key"); then
       if [[ -n "$value" && "$value" != "<no value>" ]]; then
-        fail "检测到 $key：平台 TLS 与 HTTP probe 冲突；改用 Ingress TLS 或同步修改 probe"
+        fail "检测到 ${key}：平台 TLS 与 HTTP probe 冲突；改用 Ingress TLS 或同步修改 probe"
       fi
     fi
   done
 else
   ok "Deployment 尚未部署，跳过运行时检查"
+fi
+
+deploy_env() {
+  local deploy=$1 key=$2
+  kubectl --context "$CONTEXT" -n "$NAMESPACE" get deploy "$deploy" \
+    -o jsonpath="{.spec.template.spec.containers[0].env[?(@.name==\"$key\")].value}" 2>/dev/null || true
+}
+
+deploy_env_fieldref() {
+  local deploy=$1 key=$2
+  kubectl --context "$CONTEXT" -n "$NAMESPACE" get deploy "$deploy" \
+    -o jsonpath="{.spec.template.spec.containers[0].env[?(@.name==\"$key\")].valueFrom.fieldRef.fieldPath}" 2>/dev/null || true
+}
+
+check_grace() {
+  local deploy=$1 grace drain_ms
+  grace=$(kubectl --context "$CONTEXT" -n "$NAMESPACE" get deploy "$deploy" \
+    -o jsonpath='{.spec.template.spec.terminationGracePeriodSeconds}' 2>/dev/null || true)
+  [[ "$grace" =~ ^[0-9]+$ ]] || grace=30
+  drain_ms=$(deploy_env "$deploy" AIOPS_TASK_DRAIN_MS)
+  [[ "$drain_ms" =~ ^[0-9]+$ ]] || drain_ms=15000
+  if (( grace * 1000 > drain_ms )); then
+    ok "$deploy 停机宽限 ${grace}s > AIOPS_TASK_DRAIN_MS ${drain_ms}ms"
+  else
+    fail "$deploy 停机宽限 ${grace}s 不大于 AIOPS_TASK_DRAIN_MS ${drain_ms}ms，任务会被提前 SIGKILL"
+  fi
+}
+
+# 多副本检查：API 副本 >1 或存在独立 worker 时，核对清单约定死的高可用前提。
+replicas=$(kubectl --context "$CONTEXT" -n "$NAMESPACE" get deploy aiops \
+  -o jsonpath='{.spec.replicas}' 2>/dev/null || true)
+[[ "$replicas" =~ ^[0-9]+$ ]] || replicas=1
+has_worker=0
+if kubectl --context "$CONTEXT" -n "$NAMESPACE" get deploy aiops-worker >/dev/null 2>&1; then
+  has_worker=1
+fi
+
+if (( replicas > 1 )) || (( has_worker == 1 )); then
+  role=$(deploy_env aiops AIOPS_ROLE)
+  instance_path=$(deploy_env_fieldref aiops AIOPS_INSTANCE_ID)
+  redis_required=$(deploy_env aiops AIOPS_REDIS_REQUIRED)
+
+  if [[ "$role" == "api" ]]; then
+    ok "多副本 aiops AIOPS_ROLE=api"
+  else
+    fail "多副本 aiops 的 AIOPS_ROLE 应为 api，当前为 '${role}'"
+  fi
+  if [[ "$instance_path" == "metadata.name" ]]; then
+    ok "多副本 aiops AIOPS_INSTANCE_ID 取自 Pod 名"
+  else
+    fail "多副本 aiops 的 AIOPS_INSTANCE_ID 未取自 metadata.name，启动回收会互相误杀"
+  fi
+  if [[ "$redis_required" == "1" ]]; then
+    ok "多副本 AIOPS_REDIS_REQUIRED=1"
+  else
+    fail "多副本未设置 AIOPS_REDIS_REQUIRED=1，Redis 故障时副本会各自放行"
+  fi
+  check_grace aiops
+
+  if (( has_worker == 1 )); then
+    worker_role=$(deploy_env aiops-worker AIOPS_ROLE)
+    worker_instance=$(deploy_env_fieldref aiops-worker AIOPS_INSTANCE_ID)
+    if [[ "$worker_role" == "worker" ]]; then
+      ok "aiops-worker AIOPS_ROLE=worker"
+    else
+      fail "aiops-worker 的 AIOPS_ROLE 应为 worker，当前为 '${worker_role}'"
+    fi
+    if [[ "$worker_instance" == "metadata.name" ]]; then
+      ok "aiops-worker AIOPS_INSTANCE_ID 取自 Pod 名"
+    else
+      fail "aiops-worker 的 AIOPS_INSTANCE_ID 未取自 metadata.name，多个 worker 会互相误杀"
+    fi
+    check_grace aiops-worker
+  fi
+
+  modes=$(kubectl --context "$CONTEXT" -n "$NAMESPACE" get pvc aiops-data \
+    -o jsonpath='{.spec.accessModes[*]}' 2>/dev/null || true)
+  if [[ " $modes " == *" ReadWriteMany "* ]]; then
+    ok "aiops-data 支持 ReadWriteMany"
+  else
+    fail "aiops-data 不是 ReadWriteMany（当前：${modes:-未找到}），多副本无法共享知识库和 secret.key"
+  fi
+
+  db_host=$(deploy_env aiops AIOPS_DB_HOST)
+  if [[ "$db_host" == "mysql" ]]; then
+    warn "AIOPS_DB_HOST 指向集群内单副本 mysql；节点故障会中断服务，生产建议接外部故障切换端点"
+  fi
+  sentinels=$(deploy_env aiops AIOPS_REDIS_SENTINELS)
+  redis_host=$(deploy_env aiops AIOPS_REDIS_HOST)
+  if [[ -z "$sentinels" && "$redis_host" == "redis" ]]; then
+    warn "Redis 使用集群内单副本；Redis 故障时所有 API 副本会同时 /ready 503"
+  fi
+else
+  ok "单副本部署，跳过多副本检查"
 fi
 
 if kubectl --context "$CONTEXT" -n "$NAMESPACE" get ingress aiops >/dev/null 2>&1; then

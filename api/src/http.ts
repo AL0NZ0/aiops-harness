@@ -8,11 +8,15 @@ import { fileURLToPath } from 'node:url'
 import { parseAssetWorkbook } from './asset-io.ts'
 import { AuthError, AuthService, hashToken, toPublicUser, type ApiKeyView } from './auth.ts'
 import type { ApiKeyRecord, ApiScope, SessionRecord, UserRecord } from './auth-store.ts'
+import { buildClientConfig, clientBaseUrl, type ClientConfig } from './client-config.ts'
+import { isTransientDbError } from './db-errors.ts'
 import { PlatformError } from './errors.ts'
+import { cacheKey, isCacheableGetPath, ResponseCache, responseCacheTtl } from './http-cache.ts'
 import { log } from './log.ts'
 import { createMcpEndpoint, type McpEndpoint } from './mcp-http.ts'
-import { incCounter, renderMetrics } from './metrics.ts'
-import { FixedWindowLimiter, rateLimitConfig, type RateLimitConfig } from './rate-limit.ts'
+import { incCounter, observeHttpRequest, renderMetrics } from './metrics.ts'
+import { RedisBackedLimiter, rateLimitConfig, type RateLimitConfig } from './rate-limit.ts'
+import type { RedisCoordinator } from './redis.ts'
 import type { ModelProviderStore, ModelRegistry } from './model-providers.ts'
 import { NOTIFICATION_TYPES, type NotificationStore, type Notifier } from './notifications.ts'
 import type { Platform } from './platform.ts'
@@ -34,6 +38,8 @@ interface ServerOptions {
   notifier?: Notifier
   /** TLS 证书；设置后 createServer 走 HTTPS。 */
   tls?: { cert: Buffer | string; key: Buffer | string }
+  /** 配置后限流跨副本共享；required 时 /ready 同时检查 Redis。 */
+  redis?: RedisCoordinator
 }
 
 type AuthMethod = 'session' | 'api_key' | 'actor'
@@ -67,26 +73,49 @@ const SESSION_COOKIE = 'aiops_session'
 const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 const STARTED_AT = Date.now()
 const LOG_REQUESTS = process.env.AIOPS_LOG_REQUESTS === '1'
+const SEND_CACHE = Symbol('aiops.sendCache')
+
+type CacheableResponse = ServerResponse & {
+  [SEND_CACHE]?: { cache: ResponseCache; key: string }
+}
 
 export function createHandler(
   platform: Platform,
   options: ServerOptions,
   mcp: McpEndpoint = createMcpEndpoint(platform),
 ): (req: IncomingMessage, res: ServerResponse) => void {
-  const limit = createRateLimit()
+  const limit = createRateLimit(options.redis)
+  const cacheTtl = responseCacheTtl()
+  const responseCache = cacheTtl > 0 ? new ResponseCache(cacheTtl) : undefined
   return (req, res) => {
-    if (LOG_REQUESTS) {
-      const started = Date.now()
-      res.on('finish', () => {
+    const started = Date.now()
+    const pathname = (req.url ?? '/').split('?')[0]
+    res.on('finish', () => {
+      observeHttpRequest(req.method ?? 'GET', pathname, res.statusCode, Date.now() - started)
+      if (LOG_REQUESTS) {
         log.info('http.request', {
           method: req.method,
-          path: (req.url ?? '/').split('?')[0],
+          path: pathname,
           status: res.statusCode,
           ms: Date.now() - started,
         })
-      })
-    }
-    void handle(req, res, platform, options, mcp, limit).catch((error) => {
+      }
+    })
+    void handle(req, res, platform, options, mcp, limit, responseCache).catch((error) => {
+      // 数据库故障切换/连接池打满属于可恢复故障：返回 503 + Retry-After，让客户端稍后重试，
+      // 不要伪装成 500，也不要吞掉错误。
+      if (isTransientDbError(error)) {
+        incCounter('aiops_db_transient_errors_total', {})
+        if (res.headersSent) {
+          res.end()
+          return
+        }
+        res.setHeader('retry-after', '3')
+        sendJson(res, 503, {
+          error: { code: 'database_unavailable', message: '数据库暂时不可用，请稍后重试' },
+        })
+        return
+      }
       if (!(error instanceof PlatformError) && !(error instanceof AuthError)) {
         log.error('请求处理失败', { method: req.method, path: (req.url ?? '/').split('?')[0], error })
         incCounter('aiops_http_errors_total', { code: 'internal' })
@@ -139,24 +168,26 @@ const PAGES: Record<string, string> = {
 }
 
 interface RateLimit {
-  limiter: FixedWindowLimiter
+  limiter: RedisBackedLimiter
   config: RateLimitConfig
 }
 
-function createRateLimit(): RateLimit | undefined {
+function createRateLimit(redis?: RedisCoordinator): RateLimit | undefined {
   const config = rateLimitConfig()
-  return config ? { limiter: new FixedWindowLimiter({ windowMs: config.windowMs }), config } : undefined
+  return config
+    ? { limiter: new RedisBackedLimiter(config.windowMs, redis), config }
+    : undefined
 }
 
-function enforceRateLimit(
+async function enforceRateLimit(
   rate: RateLimit | undefined,
   res: ServerResponse,
   key: string,
   max: number,
   scope: string,
-): void {
+): Promise<void> {
   if (!rate || max <= 0) return
-  const result = rate.limiter.check(key, max)
+  const result = await rate.limiter.check(key, max)
   if (result.allowed) return
   incCounter('aiops_rate_limited_total', { scope })
   res.setHeader('retry-after', String(result.retryAfterSec))
@@ -170,6 +201,7 @@ async function handle(
   options: ServerOptions,
   mcp: McpEndpoint,
   rate?: RateLimit,
+  responseCache?: ResponseCache,
 ): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://127.0.0.1')
   const method = req.method ?? 'GET'
@@ -177,14 +209,31 @@ async function handle(
     sendJson(res, 200, {
       ok: true,
       version: VERSION,
-      features: { finishTask: true, auth: Boolean(options.auth), tls: Boolean(options.tls) },
+      features: {
+        finishTask: true,
+        auth: Boolean(options.auth),
+        tls: Boolean(options.tls),
+        redis: Boolean(options.redis),
+      },
     })
     return
   }
   // K8s readiness：进程活着但 MySQL 连不上时不应接流量；存活探针仍用 /health。
+  // Redis 未配置时忽略；配置为强依赖（AIOPS_REDIS_REQUIRED=1）时连不上就不接流量，
+  // 否则限流和吊销广播会静默退化成单副本语义。
   if (method === 'GET' && url.pathname === '/ready') {
-    const ready = await platform.probeReady()
-    sendJson(res, ready ? 200 : 503, { ok: ready, database: ready ? 'ok' : 'unavailable' })
+    const database = await platform.probeReady()
+    let redisState: 'disabled' | 'ok' | 'unavailable' = 'disabled'
+    if (options.redis) {
+      const ok = options.redis.required ? await options.redis.ping() : options.redis.isReady()
+      redisState = ok ? 'ok' : 'unavailable'
+    }
+    const ready = database && (redisState !== 'unavailable' || !options.redis?.required)
+    sendJson(res, ready ? 200 : 503, {
+      ok: ready,
+      database: database ? 'ok' : 'unavailable',
+      ...(options.redis ? { redis: redisState } : {}),
+    })
     return
   }
   // Prometheus 抓取端点：不走会话认证；设置 AIOPS_METRICS_TOKEN 后要求 Bearer token。
@@ -195,7 +244,7 @@ async function handle(
       const token = typeof header === 'string' && header.startsWith('Bearer ') ? header.slice(7).trim() : ''
       if (!token || !sameToken(token, expected)) throw new PlatformError('metrics token 不正确', 401, 'unauthorized')
     }
-    const body = await renderMetrics(platform, options.auth, STARTED_AT)
+    const body = await renderMetrics(platform, options.auth, STARTED_AT, Date.now(), options.redis)
     res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8', 'cache-control': 'no-cache' })
     res.end(body)
     return
@@ -210,14 +259,14 @@ async function handle(
     return
   }
   if (method === 'POST' && url.pathname === '/api/auth/login') {
-    enforceRateLimit(rate, res, `login:${clientIp(req) ?? 'unknown'}`, rate?.config.loginMax ?? 0, 'login')
+    await enforceRateLimit(rate, res, `login:${clientIp(req) ?? 'unknown'}`, rate?.config.loginMax ?? 0, 'login')
     await login(req, res, options)
     return
   }
   // 告警接入：外部监控用接入源 token 认证，不走会话/API key；只建只读排查任务。
   const alertHook = method === 'POST' ? url.pathname.match(/^\/api\/hooks\/alerts\/([^/]+)$/) : null
   if (alertHook) {
-    enforceRateLimit(rate, res, `alert:${clientIp(req) ?? 'unknown'}`, rate?.config.max ?? 0, 'alert')
+    await enforceRateLimit(rate, res, `alert:${clientIp(req) ?? 'unknown'}`, rate?.config.max ?? 0, 'alert')
     const sourceId = decodeURIComponent(alertHook[1])
     const token = alertToken(req)
     // 先验 Token 再读 body；ingestAlert 内部还会再校验一次，防止轮换竞态。
@@ -245,29 +294,50 @@ async function handle(
     await sendPage(res, PAGES[url.pathname])
     return
   }
-  // /mcp 和 API 统一按客户端 IP 限流；认证后再叠加按账号的写请求限流。
-  if (url.pathname.startsWith('/api/') || url.pathname === '/mcp') {
-    enforceRateLimit(rate, res, `ip:${clientIp(req) ?? 'unknown'}`, rate?.config.max ?? 0, 'general')
+  // 未带凭据的请求先按 IP 限流；带凭据的认证成功后按账号限流。
+  // 500 人走同一个 NAT 出口时，共用 IP 桶会把正常轮询打成 429。
+  const credentialed = hasCredentials(req)
+  if (!credentialed && (url.pathname.startsWith('/api/') || url.pathname === '/mcp')) {
+    await enforceRateLimit(rate, res, `ip:${clientIp(req) ?? 'unknown'}`, rate?.config.max ?? 0, 'general')
   }
   if (method === 'GET' && url.pathname === '/api/actors') {
     // 本机 header 模式下身份列表公开；账号模式下必须先登录，避免匿名枚举用户
     let visible = platform.listActors()
     if (options.auth) {
       const actorAuth = await authenticate(req, options)
-      if (!actorAuth) throw new PlatformError('请先登录', 401, 'unauthorized')
+      if (!actorAuth) {
+        if (credentialed) {
+          await enforceRateLimit(rate, res, `ip:${clientIp(req) ?? 'unknown'}`, rate?.config.max ?? 0, 'general')
+        }
+        throw new PlatformError('请先登录', 401, 'unauthorized')
+      }
+      await enforceRateLimit(rate, res, `general:actor:${actorAuth.actorId}`, rate?.config.max ?? 0, 'general')
       if (actorAuth.method === 'api_key') requireApiScope(actorAuth.apiKey!, method, url.pathname)
       assertPasswordChanged(actorAuth, method, url.pathname)
       const roles = actorAuth.user?.roles ?? []
       const canSeeAll = roles.includes('admin') || roles.includes('auditor') || roles.includes('approver')
       if (!canSeeAll) visible = visible.filter((actor) => actor.id === actorAuth.actorId)
+    } else if (credentialed) {
+      // 本机 header 模式没有 AuthService，但仍然按 x-actor-id 分桶。
+      const actorAuth = await authenticate(req, options)
+      if (actorAuth) {
+        await enforceRateLimit(rate, res, `general:actor:${actorAuth.actorId}`, rate?.config.max ?? 0, 'general')
+      } else {
+        await enforceRateLimit(rate, res, `ip:${clientIp(req) ?? 'unknown'}`, rate?.config.max ?? 0, 'general')
+      }
     }
     sendJson(res, 200, { actors: visible })
     return
   }
   const auth = await authenticate(req, options)
   if (!auth) {
+    // 无效凭据也要落到 IP 桶，否则伪造 Cookie/Token 可以绕开限流反复打会话查询。
+    if (credentialed) {
+      await enforceRateLimit(rate, res, `ip:${clientIp(req) ?? 'unknown'}`, rate?.config.max ?? 0, 'general')
+    }
     throw new PlatformError(options.auth ? '请先登录' : '缺少 X-Actor-Id', 401, 'unauthorized')
   }
+  await enforceRateLimit(rate, res, `general:actor:${auth.actorId}`, rate?.config.max ?? 0, 'general')
   assertPasswordChanged(auth, method, url.pathname)
   const unsafe = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS'
   if (auth.method === 'session' && unsafe) {
@@ -277,7 +347,32 @@ async function handle(
     }
   }
   if (auth.method === 'api_key') requireApiScope(auth.apiKey!, method, url.pathname)
-  if (unsafe) enforceRateLimit(rate, res, `actor:${auth.actorId}`, rate?.config.writeMax ?? 0, 'write')
+  if (unsafe) await enforceRateLimit(rate, res, `actor:${auth.actorId}`, rate?.config.writeMax ?? 0, 'write')
+  // 写操作后立刻清掉该账号的列表缓存，用户提交操作后不会看到旧结果。
+  if (responseCache && unsafe) responseCache.clearActor(auth.actorId)
+  if (responseCache && method === 'GET' && isCacheableGetPath(url.pathname)) {
+    const key = cacheKey(auth.actorId, url.pathname, url.search)
+    const cached = responseCache.get(key)
+    if (cached) {
+      incCounter('aiops_http_cache_total', { result: 'hit' })
+      const headers = {
+        etag: cached.etag,
+        'cache-control': 'private, no-cache',
+        vary: 'Cookie, Authorization',
+      }
+      if (notModified(req, cached.etag)) {
+        res.writeHead(304, headers)
+        res.end()
+        return
+      }
+      res.writeHead(200, { ...headers, 'content-type': 'application/json; charset=utf-8' })
+      res.end(cached.body)
+      return
+    }
+    incCounter('aiops_http_cache_total', { result: 'miss' })
+    // sendJson 在真正生成 200 响应时把 body 和 ETag 写回缓存。
+    ;(res as CacheableResponse)[SEND_CACHE] = { cache: responseCache, key }
+  }
   const ctx: Ctx = {
     req,
     res,
@@ -651,7 +746,13 @@ async function createUser(ctx: Ctx): Promise<void> {
   await syncActors(ctx)
   sendJson(ctx.res, 201, {
     user: toPublicUser(user),
-    ...(issued ? { key: issued.key, token: issued.token } : {}),
+    ...(issued
+      ? {
+          key: issued.key,
+          token: issued.token,
+          clientConfig: clientConfigFor(ctx, user.username, issued.token, issued.key.name),
+        }
+      : {}),
   })
 }
 
@@ -666,7 +767,28 @@ async function issueUserKey(ctx: Ctx): Promise<void> {
     scopes: defaultKeyScopes(user.roles),
     issuedBy: ctx.actorId,
   })
-  sendJson(ctx.res, 201, { key: created.key, token: created.token })
+  sendJson(ctx.res, 201, {
+    key: created.key,
+    token: created.token,
+    clientConfig: clientConfigFor(ctx, user.username, created.token, created.key.name),
+  })
+}
+
+/** 只用于签发响应：配置里带 token 明文，不能写事件、日志或列表接口。 */
+function clientConfigFor(ctx: Ctx, username: string, token: string, keyName?: string): ClientConfig {
+  return buildClientConfig({ baseUrl: clientBaseUrl(ctx.req), token, username, ...(keyName ? { keyName } : {}) })
+}
+
+async function clientConfigForUser(
+  ctx: Ctx,
+  userId: string,
+  token: string,
+  keyName?: string,
+): Promise<ClientConfig | undefined> {
+  const user = ctx.auth.user?.id === userId
+    ? ctx.auth.user
+    : (await ctx.authService!.listUsers()).find((item) => item.id === userId)
+  return user ? clientConfigFor(ctx, user.username, token, keyName) : undefined
 }
 
 /** 管理员建号时按角色给默认 scope；个人可以在「账号」页自行增减。 */
@@ -755,7 +877,12 @@ async function createApiKey(ctx: Ctx): Promise<void> {
     expiresAt: stringField(body, 'expiresAt'),
     issuedBy: ctx.actorId,
   })
-  sendJson(ctx.res, 201, { key: created.key, token: created.token })
+  const clientConfig = await clientConfigForUser(ctx, userId, created.token, created.key.name)
+  sendJson(ctx.res, 201, {
+    key: created.key,
+    token: created.token,
+    ...(clientConfig ? { clientConfig } : {}),
+  })
 }
 
 async function revokeApiKey(ctx: Ctx): Promise<void> {
@@ -783,7 +910,12 @@ async function rotateApiKey(ctx: Ctx): Promise<void> {
     throw new PlatformError('不能轮换别人的 API key', 403, 'forbidden')
   }
   const created = await ctx.authService!.rotateApiKey(key.id, ctx.actorId)
-  sendJson(ctx.res, 201, { key: created.key, token: created.token })
+  const clientConfig = await clientConfigForUser(ctx, key.userId, created.token, created.key.name)
+  sendJson(ctx.res, 201, {
+    key: created.key,
+    token: created.token,
+    ...(clientConfig ? { clientConfig } : {}),
+  })
 }
 
 function requireApiScope(key: ApiKeyRecord, method: string, pathname: string): void {
@@ -818,6 +950,17 @@ function requiredScope(method: string, pathname: string): ApiKeyRecord['scopes']
   }
   if (pathname === '/api/tools' || pathname === '/api/skills' || pathname === '/api/actors') return 'tasks:read'
   return undefined
+}
+
+/** 是否带了任何凭据；用于决定先按 IP 还是认证后按账号限流。 */
+function hasCredentials(req: IncomingMessage): boolean {
+  const authorization = req.headers.authorization
+  if (typeof authorization === 'string' && authorization.startsWith('Bearer ') && authorization.slice(7).trim()) {
+    return true
+  }
+  const actor = req.headers['x-actor-id']
+  if (typeof actor === 'string' && actor.trim()) return true
+  return Boolean(parseCookies(req.headers.cookie)[SESSION_COOKIE])
 }
 
 function parseCookies(header: string | undefined): Record<string, string> {
@@ -1962,6 +2105,8 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body)
   const etag = etagOf(payload)
   if (res.req.method === 'GET' && status === 200) {
+    const target = (res as CacheableResponse)[SEND_CACHE]
+    target?.cache.set(target.key, payload, etag)
     res.setHeader('etag', etag)
     res.setHeader('cache-control', 'private, no-cache')
     res.setHeader('vary', 'Cookie, Authorization')

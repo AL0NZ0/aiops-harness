@@ -21,6 +21,14 @@ export interface AgentSessionOptions {
   idleFinishMs?: number
   /** 自动建任务时写入的 sessionId，便于把平台任务和 DSH 会话对上。 */
   sessionId?: string
+  /** 从持久化会话恢复的任务上下文；远程 HTTP 会话每次请求都会重建。 */
+  initialState?: { taskId?: string; autoTask?: boolean }
+  /**
+   * 是否由本对象管理空闲计时器，默认 true（stdio 代理）。
+   * 远程 HTTP 会话由 mcp-http 按持久化的最后活跃时间统一管理，必须设为 false，
+   * 否则每次请求重建的旧对象会在 120 秒后误结束仍在使用的任务。
+   */
+  manageIdle?: boolean
 }
 
 export interface AgentSession {
@@ -28,6 +36,8 @@ export interface AgentSession {
   callTool(name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }>
   /** 当前任务号，仅用于诊断。 */
   taskId(): string
+  /** 持久化用：当前任务号和是否为自动任务。 */
+  state(): { taskId: string; autoTask: boolean }
   /** 关闭会话：停掉空闲计时器，并把自动任务收尾，避免永久停在 running。 */
   dispose(): Promise<void>
 }
@@ -145,9 +155,10 @@ export function toolsSignature(tools: McpToolInfo[]): string {
 
 /** 一个会话对应一个 DSH 终端/远程连接，同时只承载一个平台任务。 */
 export function createAgentSession(api: AgentToolApi, options: AgentSessionOptions = {}): AgentSession {
-  let currentTaskId = ''
-  let autoTask = false
+  let currentTaskId = options.initialState?.taskId ?? ''
+  let autoTask = options.initialState?.autoTask === true
   let idleTimer: ReturnType<typeof setTimeout> | undefined
+  const manageIdle = options.manageIdle !== false
   const idleEnv = Number(options.idleFinishMs ?? process.env.AIOPS_IDLE_FINISH_MS ?? 120_000)
   const IDLE_FINISH_MS = Number.isFinite(idleEnv) && idleEnv >= 1_000 ? idleEnv : 120_000
   const sessionId = options.sessionId ?? `mcp:${process.pid}`
@@ -157,6 +168,7 @@ export function createAgentSession(api: AgentToolApi, options: AgentSessionOptio
   }
 
   function scheduleIdleFinish(): void {
+    if (!manageIdle) return
     if (idleTimer) clearTimeout(idleTimer)
     if (!currentTaskId) return
     idleTimer = setTimeout(() => {
@@ -324,6 +336,7 @@ export function createAgentSession(api: AgentToolApi, options: AgentSessionOptio
     listTools,
     callTool,
     taskId: () => currentTaskId,
+    state: () => ({ taskId: currentTaskId, autoTask }),
     async dispose() {
       if (idleTimer) clearTimeout(idleTimer)
       idleTimer = undefined

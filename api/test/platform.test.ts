@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { generateKeyPairSync, randomBytes } from 'node:crypto'
+import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer as createNodeServer, type Server } from 'node:http'
 import { createServer as createTcpServer, type AddressInfo } from 'node:net'
@@ -26,6 +26,7 @@ import { SecretBox } from '../src/secret-box.ts'
 import { VERSION } from '../src/version.ts'
 import { ToolBroker } from '../src/broker.ts'
 import { MemoryStore } from '../src/store.ts'
+import { RedisCoordinator } from '../src/redis.ts'
 import { loadSkills } from '../src/skills.ts'
 import type { NotificationEvent } from '../src/notifications.ts'
 import type { Actor, Approval, Task, TaskEvent, Tool } from '../src/types.ts'
@@ -56,6 +57,15 @@ async function boot(options: {
   agentMaxSteps?: number
   securityEvent?: (type: string, detail: Record<string, unknown>) => void
   notify?: (event: NotificationEvent) => void
+  taskQueue?: boolean
+  taskQueuePollMs?: number
+  taskWorkerConcurrency?: number
+  runnerHeartbeatMs?: number
+  runnerStaleMs?: number
+  taskDrainMs?: number
+  workerEnabled?: boolean
+  redis?: RedisCoordinator
+  store?: MemoryStore
 } = {}) {
   const world = {
     pods: [
@@ -139,7 +149,7 @@ async function boot(options: {
     return { tools: upstream.tools, close: upstream.close }
   }
   const startup = await buildTools()
-  const store = new MemoryStore()
+  const store = options.store ?? new MemoryStore()
   const platform = new Platform({
     actors,
     skills,
@@ -161,6 +171,14 @@ async function boot(options: {
     ...(options.agentMaxSteps !== undefined ? { agentMaxSteps: options.agentMaxSteps } : {}),
     ...(options.securityEvent ? { securityEvent: options.securityEvent } : {}),
     ...(options.notify ? { notify: options.notify } : {}),
+    ...(options.taskQueue ? { taskQueue: true } : {}),
+    ...(options.taskQueuePollMs !== undefined ? { taskQueuePollMs: options.taskQueuePollMs } : {}),
+    ...(options.taskWorkerConcurrency !== undefined ? { taskWorkerConcurrency: options.taskWorkerConcurrency } : {}),
+    ...(options.runnerHeartbeatMs !== undefined ? { runnerHeartbeatMs: options.runnerHeartbeatMs } : {}),
+    ...(options.runnerStaleMs !== undefined ? { runnerStaleMs: options.runnerStaleMs } : {}),
+    ...(options.taskDrainMs !== undefined ? { taskDrainMs: options.taskDrainMs } : {}),
+    ...(options.workerEnabled !== undefined ? { workerEnabled: options.workerEnabled } : {}),
+    ...(options.redis ? { redis: options.redis } : {}),
   })
   const server = createServer(platform, {
     internalToken: 'test-token',
@@ -1278,6 +1296,62 @@ test('运行中的 model.delta 从内存合并返回，结束后落成正式事�
   }
 })
 
+test('实时模型增量写 Redis，另一个副本也能看到', {
+  skip: process.env.AIOPS_TEST_REDIS_URL ? false : '未设置 AIOPS_TEST_REDIS_URL',
+}, async () => {
+  const url = process.env.AIOPS_TEST_REDIS_URL
+  if (!url) return
+  let release: (() => void) | undefined
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const model: ChatModel = {
+    async complete(input) {
+      input.onDelta?.('实时')
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      input.onDelta?.('输出')
+      await gate
+      return { content: '实时输出', toolCalls: [] }
+    },
+  }
+  const config = {
+    url,
+    prefix: `aiops-test:${randomUUID().slice(0, 8)}:`,
+    required: true,
+    connectTimeoutMs: 1_000,
+    commandTimeoutMs: 1_000,
+  }
+  const redisA = new RedisCoordinator(config)
+  const redisB = new RedisCoordinator(config)
+  assert.equal(await redisA.connect(), true)
+  assert.equal(await redisB.connect(), true)
+  // 两个 Platform 共用一个存储，模拟 API 和 worker 分进程。
+  const store = new MemoryStore()
+  const a = await boot({ model, store, redis: redisA })
+  const b = await boot({ store, redis: redisB })
+  try {
+    const created = await api(a.base, 'alice', 'POST', '/api/tasks', { prompt: '跨副本实时输出测试' })
+    const taskId = created.body.task.id as string
+    let live: TaskEvent | undefined
+    for (let index = 0; index < 100 && !live; index += 1) {
+      const events = await b.platform.listEvents('alice', taskId)
+      live = events.find((event) => (event.data as { live?: boolean } | undefined)?.live === true)
+      if (!live) await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    assert.equal((live?.data as { text?: string } | undefined)?.text, '实时输出')
+    release?.()
+    const task = await a.platform.waitUntil(taskId, (item) => item.status === 'succeeded', 5000)
+    const events = await b.platform.listEvents('alice', task.id)
+    const deltas = events.filter((event) => event.type === 'model.delta')
+    assert.equal(deltas.length, 1)
+    assert.equal((deltas[0]?.data as { text?: string } | undefined)?.text, '实时输出')
+    assert.equal(events.some((event) => (event.data as { live?: boolean } | undefined)?.live === true), false)
+  } finally {
+    await a.close()
+    await b.close()
+    await redisA.close()
+    await redisB.close()
+  }
+})
+
 test('GET JSON 响应带 ETag，未变化时返回 304', async () => {
   const ctx = await boot()
   try {
@@ -2060,6 +2134,101 @@ test('compose 启动时自动回收中断任务', async () => {
   }
 })
 
+test('队列模式任务落库后由 worker 原子领取执行，并保留 provider/model', async () => {
+  const ctx = await boot({ taskQueue: true, taskQueuePollMs: 100 })
+  try {
+    const task = await ctx.platform.createTask('alice', {
+      prompt: '排查 checkout-api CrashLoopBackOff',
+      provider: 'p1',
+      model: 'm1',
+    })
+    const stored = await ctx.store.getTask(task.id)
+    assert.equal(stored?.provider, 'p1')
+    assert.equal(stored?.model, 'm1')
+    const done = await ctx.platform.waitUntil(task.id, (item) => item.status === 'succeeded', 5000)
+    assert.match(done.result ?? '', /checkout-api/)
+    assert.equal((await ctx.store.getTask(task.id))?.runnerId, 'local')
+  } finally {
+    await ctx.platform.stopTaskWorkers()
+    await ctx.close()
+  }
+})
+
+test('队列模式启动回收保留 queued 任务，worker 会继续执行', async () => {
+  const ctx = await boot({ taskQueue: true, taskQueuePollMs: 100 })
+  try {
+    const now = new Date().toISOString()
+    await ctx.store.saveTask({
+      id: 'task_queued_restart',
+      sessionId: 'local:task_queued_restart',
+      ownerId: 'alice',
+      title: 'queued restart',
+      prompt: '排查 checkout-api CrashLoopBackOff',
+      skill: 'k8s-troubleshooting',
+      status: 'queued',
+      origin: 'web',
+      createdAt: now,
+      updatedAt: now,
+    })
+    assert.equal(await ctx.platform.recoverInterruptedTasks(), 0)
+    assert.equal((await ctx.store.getTask('task_queued_restart'))?.status, 'queued')
+    ctx.platform.startTaskWorkers()
+    const done = await ctx.platform.waitUntil(
+      'task_queued_restart',
+      (item) => item.status === 'succeeded',
+      5000,
+    )
+    assert.equal(done.status, 'succeeded')
+  } finally {
+    await ctx.platform.stopTaskWorkers()
+    await ctx.close()
+  }
+})
+
+test('队列模式下等待审批的任务不占 worker 并发', async () => {
+  const model: ChatModel = {
+    async complete(input) {
+      const prompt = input.messages
+        .filter((message) => message.role === 'user')
+        .map((message) => String(message.content ?? ''))
+        .join('\n')
+      if (prompt.includes('需要审批的重启')) {
+        const done = input.messages.some((message) => message.role === 'tool')
+        if (!done) {
+          return {
+            content: '',
+            toolCalls: [{
+              id: 'call_restart',
+              type: 'function',
+              function: { name: 'demo_restart', arguments: '{"namespace":"shop","name":"checkout-api"}' },
+            }],
+          }
+        }
+        return { content: '重启完成', toolCalls: [] }
+      }
+      return { content: '只读完成', toolCalls: [] }
+    },
+  }
+  // 并发设为 1：如果等审批的任务占着额度，后一个只读任务会一直排队到超时。
+  const ctx = await boot({ model, taskQueue: true, taskQueuePollMs: 100, taskWorkerConcurrency: 1 })
+  try {
+    const blocked = await ctx.platform.createTask('alice', { prompt: '需要审批的重启' })
+    await ctx.platform.waitUntil(blocked.id, (item) => item.status === 'awaiting_approval', 5000)
+    const passthrough = await ctx.platform.createTask('alice', { prompt: '只读检查' })
+    await ctx.platform.waitUntil(passthrough.id, (item) => item.status === 'succeeded', 5000)
+
+    const pending = (await api(ctx.base, 'alice', 'GET', '/api/approvals?status=pending')).body.approvals
+    const approvalId = pending.find((item: { taskId: string }) => item.taskId === blocked.id).id as string
+    assert.equal((await api(ctx.base, 'bob', 'POST', `/api/approvals/${approvalId}`, {
+      decision: 'approved',
+    })).status, 200)
+    await ctx.platform.waitUntil(blocked.id, (item) => item.status === 'succeeded', 5000)
+  } finally {
+    await ctx.platform.stopTaskWorkers()
+    await ctx.close()
+  }
+})
+
 test('demo 配置能检索本地知识库', async () => {
   const running = await compose('config/platform.json', { store: new MemoryStore(), mcpServers: [] })
   const hits = await running.platform.searchKnowledge('alice', 'CrashLoop', 3)
@@ -2558,6 +2727,135 @@ test('清理只删除过期终态任务及其事件、审批、审计和安全�
     assert.equal(await ctx.store.purgeSecurityEvents(now), 1)
     const securityEvents = await ctx.store.listSecurityEvents(10)
     assert.deepEqual(securityEvents.map((event) => event.id), ['sec_new'])
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('孤儿任务回收只处理心跳过期的执行实例', async () => {
+  const ctx = await boot({ instanceId: 'pod-self' })
+  try {
+    const now = new Date('2026-06-01T12:00:00.000Z')
+    const old = new Date(now.getTime() - 120_000).toISOString()
+    const fresh = new Date(now.getTime() - 5_000).toISOString()
+    await ctx.store.heartbeatTaskRunner('pod-dead', old)
+    await ctx.store.heartbeatTaskRunner('pod-alive', fresh)
+    // 本实例的心跳也过期，但回收必须跳过自己，避免时钟偏差误杀。
+    await ctx.store.heartbeatTaskRunner('pod-self', old)
+    const makeTask = (id: string, runnerId?: string, status: Task['status'] = 'running'): Task => ({
+      id,
+      sessionId: `local:${id}`,
+      ownerId: 'alice',
+      title: id,
+      prompt: id,
+      skill: 'monitoring-analysis',
+      status,
+      origin: 'web',
+      ...(runnerId ? { runnerId } : {}),
+      createdAt: old,
+      updatedAt: old,
+    })
+    await ctx.store.saveTask(makeTask('task_dead', 'pod-dead'))
+    await ctx.store.saveTask(makeTask('task_alive', 'pod-alive'))
+    await ctx.store.saveTask(makeTask('task_legacy'))
+    await ctx.store.saveTask(makeTask('task_self', 'pod-self', 'awaiting_approval'))
+    await ctx.store.saveApproval({
+      id: 'apr_dead',
+      taskId: 'task_dead',
+      ownerId: 'alice',
+      tool: 'demo.restart',
+      args: {},
+      argsHash: '{}',
+      status: 'pending',
+      requestedBy: 'alice',
+      requestedAt: old,
+      consumed: false,
+    })
+
+    assert.equal(await ctx.platform.reapOrphanTasks(now), 1)
+    const dead = await ctx.store.getTask('task_dead')
+    assert.equal(dead?.status, 'failed')
+    assert.match(dead?.error ?? '', /心跳超时/)
+    assert.equal((await ctx.store.getApproval('apr_dead'))?.status, 'rejected')
+    assert.equal((await ctx.store.getApproval('apr_dead'))?.decidedBy, 'system')
+    assert.equal((await ctx.store.getTask('task_alive'))?.status, 'running')
+    // 没有心跳记录的旧版本任务不猜归属，留给启动回收或审批过期处理。
+    assert.equal((await ctx.store.getTask('task_legacy'))?.status, 'running')
+    assert.equal((await ctx.store.getTask('task_self'))?.status, 'awaiting_approval')
+    assert.ok((await ctx.store.eventsFor('task_dead')).some((event) => event.type === 'task.failed'))
+    // 幂等：同一批任务再次回收不会重复写失败事件。
+    assert.equal(await ctx.platform.reapOrphanTasks(now), 0)
+    assert.equal((await ctx.store.eventsFor('task_dead')).filter((event) => event.type === 'task.failed').length, 1)
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('执行实例心跳正常退出才清理，仍有任务时保留给孤儿回收', async () => {
+  const withTask = await boot({ taskQueue: true, instanceId: 'pod-hb' })
+  const idle = await boot({ taskQueue: true, instanceId: 'pod-idle' })
+  try {
+    withTask.platform.startRunnerHeartbeat()
+    idle.platform.startRunnerHeartbeat()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.ok((await withTask.store.listTaskRunners()).some((runner) => runner.runnerId === 'pod-hb'))
+    assert.ok((await idle.store.listTaskRunners()).some((runner) => runner.runnerId === 'pod-idle'))
+
+    const now = new Date().toISOString()
+    await withTask.store.saveTask({
+      id: 'task_running',
+      sessionId: 'local:task_running',
+      ownerId: 'alice',
+      title: 'running',
+      prompt: 'running',
+      skill: 'monitoring-analysis',
+      status: 'running',
+      origin: 'web',
+      runnerId: 'pod-hb',
+      createdAt: now,
+      updatedAt: now,
+    })
+    await withTask.platform.close()
+    // 还有本实例的任务在跑时保留心跳，让主副本在过期后回收。
+    assert.ok((await withTask.store.listTaskRunners()).some((runner) => runner.runnerId === 'pod-hb'))
+
+    await idle.platform.close()
+    assert.ok(!(await idle.store.listTaskRunners()).some((runner) => runner.runnerId === 'pod-idle'))
+  } finally {
+    await withTask.close()
+    await idle.close()
+  }
+})
+
+test('停机时中止的任务标记失败，不按用户取消处理', async () => {
+  let release = (): void => {}
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const model: ChatModel = {
+    async complete() {
+      await gate
+      throw new Error('模型调用被中止')
+    },
+  }
+  const ctx = await boot({
+    model,
+    taskQueue: true,
+    instanceId: 'pod-shutdown',
+    taskQueuePollMs: 50,
+  })
+  try {
+    const task = await ctx.platform.createTask('alice', { prompt: '检查集群', skill: 'monitoring-analysis' })
+    await ctx.platform.waitUntil(task.id, (item) => item.status === 'running', 3000)
+    const shutdown = ctx.platform.shutdownTasks(20)
+    setTimeout(release, 80)
+    assert.equal(await shutdown, 1)
+    const final = await ctx.store.getTask(task.id)
+    assert.equal(final?.status, 'failed')
+    assert.match(final?.error ?? '', /平台停止/)
+    const events = await ctx.store.eventsFor(task.id)
+    assert.ok(events.some((event) => event.type === 'task.failed'))
+    assert.ok(!events.some((event) => event.type === 'task.cancelled'))
   } finally {
     await ctx.close()
   }

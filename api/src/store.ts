@@ -1,3 +1,4 @@
+import type { AssetProbeResult } from './asset-probe.ts'
 import { MemoryAuthStore } from './auth-store.ts'
 import type { Approval, AuditRecord, Task, TaskEvent } from './types.ts'
 
@@ -36,6 +37,31 @@ export interface QueryPage<T> {
   total: number
 }
 
+/**
+ * 远程 /mcp 会话的最小持久化状态。
+ * 会话本身不保存模型上下文，只有当前任务号和是否自动任务；
+ * 落库后任意副本都能接续同一个 DSH 会话，多实例不再要求粘性。
+ */
+export interface McpSessionRecord {
+  id: string
+  actorId: string
+  taskId: string
+  autoTask: boolean
+  createdAt: string
+  lastSeenAt: string
+}
+
+/**
+ * 任务执行实例的存活心跳。每个能领取任务的进程定期续写 last_seen_at；
+ * 主副本据此判断某条 running/awaiting_approval 任务的执行者是否已经消失。
+ * 心跳只用于判定孤儿任务，不承担任务归属或调度职责。
+ */
+export interface TaskRunnerRecord {
+  runnerId: string
+  startedAt: string
+  lastSeenAt: string
+}
+
 /** 一个事务或连接内的存储操作。 */
 export interface StoreTx {
   saveTask(task: Task): Promise<void>
@@ -61,6 +87,42 @@ export interface StoreTx {
 
 export interface Store extends StoreTx {
   transaction<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T>
+  /**
+   * 任务队列：原子领取一条排队的平台任务（origin=web/alert），标成 running 并写 runnerId。
+   * MySQL 用 FOR UPDATE SKIP LOCKED，多副本并发领取不会重复执行；没有可领取任务返回 undefined。
+   * 外部 Agent 任务（dsh/api）不经过平台 worker，永远不会被领取。
+   */
+  claimQueuedTask(runnerId: string, now: string): Promise<Task | undefined>
+  /**
+   * 执行实例心跳：runnerId 和任务里的 runnerId 一致。有任务能力的进程定期续写；
+   * 主副本根据 last_seen_at 回收孤儿任务。内存实现只保留进程内状态。
+   */
+  heartbeatTaskRunner(runnerId: string, now: string): Promise<void>
+  /** 实例正常退出时删除心跳；仅在确认没有未结束任务时调用。 */
+  deleteTaskRunner(runnerId: string): Promise<void>
+  listTaskRunners(): Promise<TaskRunnerRecord[]>
+  /** 清理已下线实例的历史心跳，避免表无限增长。 */
+  pruneTaskRunnersBefore(cutoff: string): Promise<number>
+  /** 回收孤儿任务用：只取平台本地执行中的任务，不拉整表。 */
+  listActiveRunnerTasks(): Promise<Task[]>
+  /** /mcp 会话：落库的只有任务上下文和最后活跃时间，任意副本都能接续。 */
+  saveMcpSession(record: McpSessionRecord): Promise<void>
+  getMcpSession(id: string): Promise<McpSessionRecord | undefined>
+  deleteMcpSession(id: string): Promise<void>
+  /** 超出会话数上限时删除最久未用的记录，返回被删除的记录供本进程收尾。 */
+  pruneMcpSessions(keep: number): Promise<McpSessionRecord[]>
+  /** 回收闲置超过 cutoff 的会话记录，返回被删除的记录供本进程收尾。 */
+  purgeMcpSessionsBefore(cutoff: string): Promise<McpSessionRecord[]>
+  /**
+   * 跨副本租约：同一时刻只允许一个副本持有。持有者应在过期前续约；
+   * 内存实现按进程内状态模拟，单进程部署永远拿得到。
+   */
+  tryAcquireLease(name: string, owner: string, ttlMs: number): Promise<boolean>
+  /** 资产后台探测结果：选主副本写入，所有副本读取同一份，重启不清空。 */
+  saveAssetProbe(result: AssetProbeResult): Promise<void>
+  listAssetProbes(): Promise<AssetProbeResult[]>
+  deleteAssetProbe(name: string): Promise<void>
+  pruneAssetProbes(keep: string[]): Promise<void>
   /** 服务端分页：过滤、可见性、排序、COUNT 都在存储层完成。 */
   queryTasks(query: TaskQuery): Promise<QueryPage<Task>>
   queryApprovals(query: ApprovalQuery): Promise<QueryPage<Approval>>
@@ -74,7 +136,17 @@ export interface Store extends StoreTx {
   /** /metrics 和总览用：按状态聚合，不把整表任务拉进内存。传 filter 时按可见性收口。 */
   countTasksByStatus(filter?: TaskVisibility): Promise<Record<string, number>>
   countApprovalsByStatus(): Promise<Record<string, number>>
+  /** /metrics 用：MySQL 连接池用量；内存实现不提供。 */
+  poolStats?(): DbPoolStats
   close(): Promise<void>
+}
+
+export interface DbPoolStats {
+  connectionLimit: number
+  total: number
+  idle: number
+  active: number
+  queued: number
 }
 
 /** 测试和本地无数据库时的内存实现。 */
@@ -84,6 +156,10 @@ export class MemoryStore extends MemoryAuthStore implements Store {
   private approvals = new Map<string, Approval>()
   private audits: AuditRecord[] = []
   private locks = new Set<string>()
+  private mcpSessions = new Map<string, McpSessionRecord>()
+  private taskRunners = new Map<string, TaskRunnerRecord>()
+  private leases = new Map<string, { owner: string; expiresAt: number }>()
+  private assetProbes = new Map<string, AssetProbeResult>()
 
   async saveTask(task: Task): Promise<void> {
     this.tasks.set(task.id, structuredClone(task))
@@ -96,6 +172,122 @@ export class MemoryStore extends MemoryAuthStore implements Store {
 
   async listTasks(): Promise<Task[]> {
     return [...this.tasks.values()].map((task) => structuredClone(task))
+  }
+
+  /** 内存实现没有并发事务，单进程内按创建时间取最早一条排队任务即可。 */
+  async claimQueuedTask(runnerId: string, now: string): Promise<Task | undefined> {
+    const queued = [...this.tasks.values()]
+      .filter((task) => task.status === 'queued' && (task.origin === 'web' || task.origin === 'alert'))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+    const task = queued[0]
+    if (!task) return undefined
+    task.status = 'running'
+    task.runnerId = runnerId
+    task.updatedAt = now
+    return structuredClone(task)
+  }
+
+  async heartbeatTaskRunner(runnerId: string, now: string): Promise<void> {
+    const current = this.taskRunners.get(runnerId)
+    this.taskRunners.set(runnerId, {
+      runnerId,
+      startedAt: current?.startedAt ?? now,
+      lastSeenAt: now,
+    })
+  }
+
+  async deleteTaskRunner(runnerId: string): Promise<void> {
+    this.taskRunners.delete(runnerId)
+  }
+
+  async listTaskRunners(): Promise<TaskRunnerRecord[]> {
+    return [...this.taskRunners.values()].map((record) => structuredClone(record))
+  }
+
+  async pruneTaskRunnersBefore(cutoff: string): Promise<number> {
+    let count = 0
+    for (const [runnerId, record] of [...this.taskRunners]) {
+      if (record.lastSeenAt < cutoff) {
+        this.taskRunners.delete(runnerId)
+        count += 1
+      }
+    }
+    return count
+  }
+
+  async listActiveRunnerTasks(): Promise<Task[]> {
+    return [...this.tasks.values()]
+      .filter(
+        (task) =>
+          (task.origin === 'web' || task.origin === 'alert') &&
+          (task.status === 'running' || task.status === 'awaiting_approval'),
+      )
+      .map((task) => structuredClone(task))
+  }
+
+  async saveMcpSession(record: McpSessionRecord): Promise<void> {
+    this.mcpSessions.set(record.id, structuredClone(record))
+  }
+
+  async getMcpSession(id: string): Promise<McpSessionRecord | undefined> {
+    const record = this.mcpSessions.get(id)
+    return record ? structuredClone(record) : undefined
+  }
+
+  async deleteMcpSession(id: string): Promise<void> {
+    this.mcpSessions.delete(id)
+  }
+
+  async pruneMcpSessions(keep: number): Promise<McpSessionRecord[]> {
+    const oldest = [...this.mcpSessions.values()].sort(
+      (a, b) => a.lastSeenAt.localeCompare(b.lastSeenAt) || a.id.localeCompare(b.id),
+    )
+    const removed: McpSessionRecord[] = []
+    while (oldest.length > keep) {
+      const record = oldest.shift()
+      if (!record) break
+      this.mcpSessions.delete(record.id)
+      removed.push(structuredClone(record))
+    }
+    return removed
+  }
+
+  async purgeMcpSessionsBefore(cutoff: string): Promise<McpSessionRecord[]> {
+    const removed: McpSessionRecord[] = []
+    for (const record of [...this.mcpSessions.values()]) {
+      if (record.lastSeenAt < cutoff) {
+        this.mcpSessions.delete(record.id)
+        removed.push(structuredClone(record))
+      }
+    }
+    return removed
+  }
+
+  async tryAcquireLease(name: string, owner: string, ttlMs: number): Promise<boolean> {
+    const now = Date.now()
+    const current = this.leases.get(name)
+    if (current && current.expiresAt >= now && current.owner !== owner) return false
+    this.leases.set(name, { owner, expiresAt: now + ttlMs })
+    return true
+  }
+
+  async saveAssetProbe(result: AssetProbeResult): Promise<void> {
+    this.assetProbes.set(result.name, structuredClone(result))
+  }
+
+  async listAssetProbes(): Promise<AssetProbeResult[]> {
+    return [...this.assetProbes.values()].map((item) => structuredClone(item))
+  }
+
+  async deleteAssetProbe(name: string): Promise<void> {
+    this.assetProbes.delete(name)
+  }
+
+  async pruneAssetProbes(keep: string[]): Promise<void> {
+    const names = new Set(keep)
+    for (const name of [...this.assetProbes.keys()]) {
+      if (!names.has(name)) this.assetProbes.delete(name)
+    }
   }
 
   async appendEvent(event: TaskEvent): Promise<void> {

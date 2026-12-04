@@ -855,6 +855,23 @@ input[type="checkbox"] {
 .modal.known-hosts-modal { width: min(620px, 100%); }
 .known-hosts-modal textarea { min-height: 160px; }
 .known-hosts-modal .notice, .known-hosts-modal .modal-error { margin-top: 10px; }
+.modal.client-config-modal { width: min(860px, 100%); }
+.client-config-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 8px; }
+.client-config-tabs .ghost.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.client-config-code {
+  margin: 0;
+  max-height: 58vh;
+  overflow: auto;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: #f7f8fa;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre;
+}
+.client-config-code code { font: inherit; }
 @media (max-width: 640px) {
   .asset-form-grid { grid-template-columns: 1fr; }
 }

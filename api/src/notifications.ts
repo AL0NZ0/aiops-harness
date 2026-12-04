@@ -1,6 +1,5 @@
 import { createHmac, randomUUID } from 'node:crypto'
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import path from 'node:path'
+import { FileJsonDocBackend, type JsonDocBackend } from './json-doc.ts'
 import { incCounter } from './metrics.ts'
 import { plaintextCodec, type SecretCodec } from './secret-box.ts'
 
@@ -98,10 +97,15 @@ const DEFAULT_SETTINGS: NotificationSettings = { enabled: true, minIntervalMs: 6
 
 export class NotificationStore {
   private state: NotificationFile | undefined
+  private version = 0
+  private revision = 0
+  private loadPromise: Promise<void> | undefined
+  private tail: Promise<unknown> = Promise.resolve()
 
   constructor(
     private readonly file: string | null,
     private readonly codec: SecretCodec = plaintextCodec,
+    private readonly backend: JsonDocBackend = new FileJsonDocBackend(file),
   ) {}
 
   async settings(): Promise<NotificationSettings> {
@@ -110,7 +114,9 @@ export class NotificationStore {
   }
 
   async updateSettings(value: unknown): Promise<NotificationSettings> {
+    return this.enqueue(async () => {
     await this.load()
+    this.revision += 1
     if (!isRecord(value)) throw new Error('通知设置必须是对象')
     for (const key of Object.keys(value)) {
       if (key !== 'enabled' && key !== 'minIntervalMs') throw new Error(`通知设置包含未知字段 ${key}`)
@@ -128,6 +134,7 @@ export class NotificationStore {
     this.state!.settings = settings
     await this.persist()
     return { ...settings }
+    })
   }
 
   async list(): Promise<NotificationWebhookView[]> {
@@ -142,7 +149,9 @@ export class NotificationStore {
   }
 
   async create(value: unknown): Promise<NotificationWebhookView> {
+    return this.enqueue(async () => {
     await this.load()
+    this.revision += 1
     if (!isRecord(value)) throw new Error('通知 webhook 必须是对象')
     const now = new Date().toISOString()
     const webhook = validateWebhook(value, undefined, now)
@@ -152,10 +161,13 @@ export class NotificationStore {
     this.state!.webhooks = [...this.state!.webhooks, webhook]
     await this.persist()
     return toView(webhook)
+    })
   }
 
   async update(id: string, value: unknown): Promise<NotificationWebhookView> {
+    return this.enqueue(async () => {
     await this.load()
+    this.revision += 1
     const existing = this.state!.webhooks.find((item) => item.id === id)
     if (!existing) throw new Error('通知 webhook 不存在')
     if (!isRecord(value)) throw new Error('通知 webhook 必须是对象')
@@ -166,15 +178,19 @@ export class NotificationStore {
     this.state!.webhooks = this.state!.webhooks.map((item) => (item.id === id ? webhook : item))
     await this.persist()
     return toView(webhook)
+    })
   }
 
   async remove(id: string): Promise<boolean> {
+    return this.enqueue(async () => {
     await this.load()
+    this.revision += 1
     const before = this.state!.webhooks.length
     this.state!.webhooks = this.state!.webhooks.filter((item) => item.id !== id)
     if (this.state!.webhooks.length === before) return false
     await this.persist()
     return true
+    })
   }
 
   async get(id: string): Promise<NotificationWebhookView | undefined> {
@@ -183,19 +199,48 @@ export class NotificationStore {
     return webhook ? toView(webhook) : undefined
   }
 
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(fn, fn)
+    this.tail = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
+  }
+
   private async load(): Promise<void> {
-    if (this.state) return
-    if (!this.file) {
-      this.state = { settings: { ...DEFAULT_SETTINGS }, webhooks: [] }
+    if (this.state === undefined) {
+      this.loadPromise ??= this.loadRecords()
+      this.loadPromise.catch(() => {
+        this.loadPromise = undefined
+      })
+      await this.loadPromise
       return
     }
-    let raw: string
-    try {
-      raw = await readFile(this.file, 'utf8')
-    } catch (error) {
-      if ((error as { code?: string }).code !== 'ENOENT') throw error
-      this.state = { settings: { ...DEFAULT_SETTINGS }, webhooks: [] }
-      return
+    if (!this.backend.shared) return
+    const version = await this.backend.version()
+    if (version === this.version) return
+    const revision = this.revision
+    const before = this.version
+    const doc = await this.backend.read()
+    if (this.version !== before || this.revision !== revision) return
+    const parsed = this.parse(doc.body)
+    this.state = parsed.state
+    this.version = doc.version
+    if (this.codec.canEncrypt && parsed.needsMigration) await this.persist()
+  }
+
+  private async loadRecords(): Promise<void> {
+    const doc = await this.backend.read()
+    this.version = doc.version
+    const parsed = this.parse(doc.body)
+    this.state = parsed.state
+    if (this.codec.canEncrypt && parsed.needsMigration) await this.persist()
+  }
+
+  private parse(raw: string | null): { state: NotificationFile; needsMigration: boolean } {
+    if (raw === null) {
+      return { state: { settings: { ...DEFAULT_SETTINGS }, webhooks: [] }, needsMigration: false }
     }
     let parsed: unknown
     try {
@@ -250,13 +295,10 @@ export class NotificationStore {
       names.add(webhook.name)
       return webhook
     })
-    this.state = { settings, webhooks }
-    if (this.codec.canEncrypt && needsMigration) await this.persist()
+    return { state: { settings, webhooks }, needsMigration }
   }
 
   private async persist(): Promise<void> {
-    if (!this.file) return
-    await mkdir(path.dirname(this.file), { recursive: true })
     const payload = {
       settings: this.state!.settings,
       webhooks: this.state!.webhooks.map((webhook) => ({
@@ -265,10 +307,7 @@ export class NotificationStore {
         ...(webhook.secret ? { secret: this.codec.encrypt(webhook.secret) } : {}),
       })),
     }
-    const temp = `${this.file}.${process.pid}.tmp`
-    await writeFile(temp, JSON.stringify(payload, null, 2), { mode: 0o600 })
-    await rename(temp, this.file)
-    await chmod(this.file, 0o600)
+    this.version = await this.backend.write(JSON.stringify(payload, null, 2), this.version)
   }
 }
 

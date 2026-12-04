@@ -1,5 +1,7 @@
+import { monitorEventLoopDelay } from 'node:perf_hooks'
 import type { AuthService } from './auth.ts'
 import type { Platform, MetricsSnapshot } from './platform.ts'
+import type { RedisCoordinator } from './redis.ts'
 import { VERSION } from './version.ts'
 
 /**
@@ -26,20 +28,98 @@ export function counterValue(name: string, labels: Record<string, string> = {}):
 /** 测试用：隔离用例之间的计数。 */
 export function resetCounters(): void {
   counters.clear()
+  httpHistograms.clear()
+  loopDelay.reset()
 }
 
 interface MetricLine {
   help: string
-  type: 'counter' | 'gauge'
+  type: 'counter' | 'gauge' | 'histogram'
   name: string
   samples: Array<{ labels?: Record<string, string | number>; value: number }>
 }
+
+/**
+ * HTTP 端点的延迟直方图。Prometheus 侧用 histogram_quantile 算 p95/p99；
+ * 路径做了归一化并限制序列数，避免任务号、资产名把标签基数打爆。
+ */
+const HTTP_BUCKETS_SECONDS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]
+const HTTP_MAX_SERIES = 300
+interface HttpHistogram {
+  method: string
+  path: string
+  status: string
+  buckets: number[]
+  sum: number
+  count: number
+}
+const httpHistograms = new Map<string, HttpHistogram>()
+
+export function observeHttpRequest(method: string, pathname: string, status: number, durationMs: number): void {
+  const path = normalizeMetricPath(pathname)
+  let key = `${method}|${path}|${status}`
+  if (!httpHistograms.has(key) && httpHistograms.size >= HTTP_MAX_SERIES) {
+    key = `${method}|other|${status}`
+  }
+  let histogram = httpHistograms.get(key)
+  if (!histogram) {
+    histogram = {
+      method,
+      path: key.split('|')[1],
+      status: String(status),
+      buckets: HTTP_BUCKETS_SECONDS.map(() => 0),
+      sum: 0,
+      count: 0,
+    }
+    httpHistograms.set(key, histogram)
+  }
+  const seconds = Math.max(0, durationMs) / 1000
+  for (let index = 0; index < HTTP_BUCKETS_SECONDS.length; index += 1) {
+    if (seconds <= HTTP_BUCKETS_SECONDS[index]) histogram.buckets[index] += 1
+  }
+  histogram.sum += seconds
+  histogram.count += 1
+}
+
+const DYNAMIC_API_GROUPS = new Set([
+  'tasks',
+  'approvals',
+  'assets',
+  'users',
+  'mcp-servers',
+  'alert-sources',
+  'model-providers',
+])
+
+export function normalizeMetricPath(pathname: string): string {
+  const segments = pathname.split('/').filter(Boolean)
+  if (segments.length < 3 || segments[0] !== 'api') return pathname
+  const group = segments[1]
+  if (DYNAMIC_API_GROUPS.has(group)) {
+    const rest = segments.slice(3).join('/')
+    return `/api/${group}/:id${rest ? `/${rest}` : ''}`
+  }
+  // /api/auth/keys/:id 这类带二级资源的接口单独收口。
+  if (group === 'auth' && segments[2] === 'keys') {
+    const rest = segments.slice(4).join('/')
+    return `/api/auth/keys${segments.length >= 4 ? '/:id' : ''}${rest ? `/${rest}` : ''}`
+  }
+  return pathname
+}
+
+const loopDelay = monitorEventLoopDelay({ resolution: 20 })
+loopDelay.enable()
+// 60 秒滚动窗口：Prometheus 默认 15 秒抓一次，不能每次抓取都重置，
+// 否则抓取间隔内的尖峰会被下一次抓取抹掉。定时重置同时避免峰值永久累积。
+const loopResetTimer = setInterval(() => loopDelay.reset(), 60_000)
+loopResetTimer.unref?.()
 
 export async function renderMetrics(
   platform: Platform,
   auth: AuthService | undefined,
   startedAt: number,
   now = Date.now(),
+  redis?: RedisCoordinator,
 ): Promise<string> {
   const snapshot = await platform.metricsSnapshot()
   const lines: MetricLine[] = [
@@ -108,7 +188,44 @@ export async function renderMetrics(
       name: 'process_heap_bytes',
       samples: [{ value: process.memoryUsage().heapUsed }],
     },
+    {
+      help: '事件循环延迟（毫秒，最近 60 秒窗口）',
+      type: 'gauge',
+      name: 'aiops_event_loop_lag_ms',
+      samples: [
+        { labels: { quantile: '0.5' }, value: milliseconds(loopDelay.percentile(50)) },
+        { labels: { quantile: '0.99' }, value: milliseconds(loopDelay.percentile(99)) },
+        { labels: { quantile: '1' }, value: milliseconds(loopDelay.max) },
+      ],
+    },
   ]
+  if (redis) {
+    lines.push({
+      help: 'Redis 协调层是否可用（1 可用，0 降级到本机兜底）',
+      type: 'gauge',
+      name: 'aiops_redis_up',
+      samples: [{ value: redis.isReady() ? 1 : 0 }],
+    })
+  }
+  if (snapshot.pool) {
+    lines.push({
+      help: 'MySQL 连接池连接数',
+      type: 'gauge',
+      name: 'aiops_db_pool_connections',
+      samples: [
+        { labels: { state: 'total' }, value: snapshot.pool.total },
+        { labels: { state: 'idle' }, value: snapshot.pool.idle },
+        { labels: { state: 'active' }, value: snapshot.pool.active },
+        { labels: { state: 'queued' }, value: snapshot.pool.queued },
+      ],
+    })
+    lines.push({
+      help: 'MySQL 连接池上限',
+      type: 'gauge',
+      name: 'aiops_db_pool_limit',
+      samples: [{ value: snapshot.pool.connectionLimit }],
+    })
+  }
   if (auth) {
     lines.push({
       help: '安全事件表累计条数',
@@ -125,7 +242,27 @@ export async function renderMetrics(
       samples: [{ labels: counter.labels, value: counter.value }],
     })
   }
-  return lines.map(renderLine).join('\n') + '\n'
+  return [lines.map(renderLine).join('\n'), renderHttpHistograms()].filter(Boolean).join('\n') + '\n'
+}
+
+function renderHttpHistograms(): string {
+  if (httpHistograms.size === 0) return ''
+  const name = 'aiops_http_request_duration_seconds'
+  const rows: string[] = [`# HELP ${name} HTTP 请求耗时（秒），按端点聚合`, `# TYPE ${name} histogram`]
+  for (const histogram of httpHistograms.values()) {
+    const common = { method: histogram.method, path: histogram.path, status: histogram.status }
+    for (let index = 0; index < HTTP_BUCKETS_SECONDS.length; index += 1) {
+      rows.push(`${name}_bucket${renderLabels({ ...common, le: HTTP_BUCKETS_SECONDS[index] })} ${histogram.buckets[index]}`)
+    }
+    rows.push(`${name}_bucket${renderLabels({ ...common, le: '+Inf' })} ${histogram.count}`)
+    rows.push(`${name}_sum${renderLabels(common)} ${histogram.sum}`)
+    rows.push(`${name}_count${renderLabels(common)} ${histogram.count}`)
+  }
+  return rows.join('\n')
+}
+
+function milliseconds(nanoseconds: number): number {
+  return Math.round(nanoseconds / 1_000_000 * 100) / 100
 }
 
 const TASK_STATUSES = ['queued', 'running', 'awaiting_approval', 'succeeded', 'failed', 'cancelled'] as const
@@ -143,7 +280,11 @@ function taskLines(snapshot: MetricsSnapshot): MetricLine {
 const COUNTER_HELP: Record<string, string> = {
   aiops_notifications_total: '通知投递结果计数',
   aiops_http_errors_total: 'HTTP 请求错误计数',
+  aiops_http_cache_total: 'GET 列表短缓存命中/未命中计数',
   aiops_rate_limited_total: '被限流拒绝的请求计数',
+  aiops_alert_hooks_total: '告警接入结果计数',
+  aiops_task_queue_claims_total: '持久化任务队列领取结果计数',
+  aiops_redis_fallback_total: 'Redis 不可用而降级到本机实现的次数',
 }
 
 function renderLine(metric: MetricLine): string {

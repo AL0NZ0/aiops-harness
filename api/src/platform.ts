@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type {
   KnowledgeDocument,
   KnowledgeDocumentInput,
@@ -6,6 +7,7 @@ import type {
   KnowledgeManager,
   KnowledgeProvider,
 } from '../../extensions/knowledge/src/types.ts'
+import { AlertCoordinator } from './alert-coordination.ts'
 import {
   alertSourceView,
   parseAlertPayload,
@@ -30,13 +32,16 @@ import { PlatformError } from './errors.ts'
 import { describeResult } from './findings.ts'
 import { ApprovalGate } from './gate.ts'
 import { nid, redact } from './ids.ts'
+import { log } from './log.ts'
+import { incCounter } from './metrics.ts'
 import type { ChatMessage, ChatModel, ChatTool, ChatToolCall } from './model.ts'
 import type { DeliveredNotification, NotificationEvent, NotificationType } from './notifications.ts'
+import type { RedisCoordinator } from './redis.ts'
 import { MAX_KNOWN_HOSTS_BYTES, matchAsset, parseKnownHosts } from './known-hosts.ts'
 import { normalizeReadPaths } from './ssh-read.ts'
 import { probeHostKey, resolveJumpTargets, testAssetConnection } from './ssh-tools.ts'
 import { renderArgs, selectSkill, stepMatches, type Skill } from './skills.ts'
-import { MemoryStore, type Store, type StoreTx, type TaskQuery } from './store.ts'
+import { MemoryStore, type DbPoolStats, type Store, type StoreTx, type TaskQuery } from './store.ts'
 import {
   isPolicyToolName,
   toolPolicySignature,
@@ -138,6 +143,11 @@ function mcpRiskConfigChanged(before: McpServerConfig[], after: McpServerConfig[
 function halted(task: Task, signal: AbortSignal): boolean {
   return signal.aborted || task.status === 'cancelled'
 }
+
+/** 任务中断原因：写进 task.error 和 task.failed 事件，便于区分重启、执行实例消失和主动停机。 */
+const RESTART_INTERRUPT = '平台重启，任务中断'
+const ORPHAN_INTERRUPT = '执行实例心跳超时，任务中断'
+const SHUTDOWN_INTERRUPT = '平台停止，任务中断'
 
 /** 外部 Agent 自己跑模型循环，平台只记任务、执行工具和处理审批。 */
 function isExternalTask(task: Task): boolean {
@@ -419,6 +429,10 @@ export interface PlatformOptions {
   rebuildTools?: (mcpServers?: McpServerConfig[], tolerateFailures?: boolean) => Promise<BuildToolsResult>
   /** 单独探测一个上游 MCP server；健康巡检用它按 server 替换或恢复工具。 */
   buildServerTools?: (server: McpServerConfig) => Promise<{ tools: Tool[]; close?: () => Promise<void> }>
+  /** role=api 时关闭队列 worker，任务只由独立 worker 进程领取。默认开启。 */
+  workerEnabled?: boolean
+  /** 多副本选主回调：只有主副本产生 MCP 健康事件和通知，避免重复告警。 */
+  isLeader?: () => boolean
   mcpErrors?: McpServerError[]
   /** 挂起审批的存活时间；<=0 关闭过期。默认 24 小时。 */
   approvalTtlMs?: number
@@ -460,6 +474,25 @@ export interface PlatformOptions {
   publicUrl?: string
   /** 同时运行的告警任务上限，默认 3；超出直接忽略并计数，避免告警风暴。 */
   alertMaxConcurrency?: number
+  /** 配了 Redis 后告警去重/频率/并发槽和实时模型增量跨副本共享。 */
+  redis?: RedisCoordinator
+  /** 运行中模型增量的 Redis 生存时间，每次更新续期；默认 120 秒。 */
+  liveDeltaTtlMs?: number
+  /**
+   * 持久化任务队列：平台任务先落库，再由 worker 用原子领取执行。
+   * 默认关闭（保持进程内 setImmediate）；多副本部署必须开启，否则排队任务不会跨实例调度。
+   */
+  taskQueue?: boolean
+  /** 每个实例并行执行的平台任务数，默认 8，范围 1-32。 */
+  taskWorkerConcurrency?: number
+  /** worker 空闲时轮询数据库的间隔，默认 1000ms，范围 100-60000。 */
+  taskQueuePollMs?: number
+  /** 执行实例心跳间隔，默认 10000ms；只在持久化队列 + worker 角色下生效。 */
+  runnerHeartbeatMs?: number
+  /** 心跳超过该时间未更新视为实例已消失，默认 60000ms；孤儿任务由主副本回收。 */
+  runnerStaleMs?: number
+  /** 优雅退出时等待运行中任务自然结束的时间，默认 15000ms；超时后中止并标失败。 */
+  taskDrainMs?: number
 }
 
 export interface AlertIngestResult {
@@ -474,6 +507,7 @@ export interface MetricsSnapshot {
   approvals: Record<string, number>
   tools: Record<string, number>
   mcp: Array<{ name: string; ok: boolean; failures: number; reviewRequired?: boolean }>
+  pool?: DbPoolStats
 }
 
 /** 首页总览；所有计数都按当前身份的可见范围计算。 */
@@ -583,26 +617,46 @@ export class Platform {
   private readonly toolBaseRisk = new Map<string, ToolRisk>()
   private policies: ToolPolicyMap = {}
   private policiesLoaded = false
-  /** 同一接入源同一 fingerprint 的冷却窗口。进程内即可，重启后最多重复排查一次。 */
-  private readonly alertSeen = new Map<string, number>()
-  /** 每个接入源的请求频率，防止误配置或告警风暴把平台打满。 */
-  private readonly alertRate = new Map<string, { count: number; resetAt: number }>()
-  /** 当前运行中的告警任务数，配合 alertMaxConcurrency 限流。 */
-  private alertActive = 0
+  /** 多副本配置同步的基线签名；undefined 表示还没初始化。 */
+  private sharedConfigSignature: string | undefined
+  private sharedPolicySignature: string | undefined
+  /** 告警去重、频率和并发槽；配 Redis 时跨副本共享。 */
+  private readonly alertCoordination: AlertCoordinator
   /** SSH 连接测试缓存，按资产名索引；仅进程内，不落盘、不写审计参数里的主机明细。 */
   private readonly assetProbes: Map<string, AssetProbeResult>
   /** 一轮探测没跑完时不再叠加，避免 SSH 会话越堆越多。 */
   private assetProbeRunning = false
   /**
-   * 模型流式输出的当前步骤文本，只放进程内，不逐条落 MySQL。
-   * 每次模型步骤结束时落一条 model.delta；运行中的内容通过 listEvents 合并返回。
+   * 模型流式输出的当前步骤文本。配 Redis 时写 `live:<taskId>`，API 和 worker 分进程也能看到；
+   * 没配时只放进程内。每次模型步骤结束时落一条 model.delta，运行中的内容通过 listEvents 合并返回。
    */
   private readonly liveDeltas = new Map<string, { text: string; at: string; seq: number }>()
+  private readonly redis?: RedisCoordinator
+  private readonly liveDeltaTtlMs: number
+  /** 持久化队列开关；关闭时沿用进程内 setImmediate。 */
+  private readonly queueMode: boolean
+  private workerStarted = false
+  private workerStopping = false
+  private workerCapacity = 8
+  /** 已领取但还没结束的任务数（含等审批的）。 */
+  private activeTasks = 0
+  /** 正在等审批的任务数；不占用 worker 并发，避免审批堆积把队列卡死。 */
+  private parkedTasks = 0
+  /** 空闲 worker 的唤醒函数；有新任务落库时立即唤醒，避免等满一个轮询周期。 */
+  private readonly workerWakers: Array<() => void> = []
+  /** 执行实例心跳定时器；正常退出时清掉，并在没有未结束任务时删除心跳记录。 */
+  private runnerHeartbeatTimer?: NodeJS.Timeout
+  /** 主动停机期间中止的任务必须标失败，不能按用户取消处理。 */
+  private shuttingDown = false
 
   constructor(private readonly options: PlatformOptions) {
+    this.queueMode = options.taskQueue === true
     this.actors = new Map(options.actors.map((actor) => [actor.id, actor]))
     this.store = options.store ?? new MemoryStore()
     this.assetProbes = options.assetProbes ?? new Map()
+    this.redis = options.redis
+    this.liveDeltaTtlMs = clampInteger(options.liveDeltaTtlMs ?? 120_000, 1_000, 3_600_000)
+    this.alertCoordination = new AlertCoordinator(options.redis)
     this.gate = new ApprovalGate(options.approvalPollMs)
     for (const tool of options.tools) this.toolBaseRisk.set(tool.name, tool.risk)
     this.broker = new ToolBroker(
@@ -626,6 +680,11 @@ export class Platform {
     const actor = this.actors.get(actorId)
     if (!actor) throw new PlatformError('未识别的身份', 401, 'unauthorized')
     return actor
+  }
+
+  /** /mcp 会话持久化跟随平台存储：MySQL 模式下任意副本都能接续，内存模式保持单进程。 */
+  sessionStore(): Store {
+    return this.store
   }
 
   /**
@@ -677,15 +736,18 @@ export class Platform {
       throw new PlatformError('只能重试自己发起的任务', 403, 'forbidden')
     }
     const events = await this.store.eventsFor(original.id)
-    // 复现当时的模型选择；任务失败在 task.started 之前时按默认 provider/model 重试。
+    // 复现当时的模型选择：优先用任务上落库的字段（队列模式重启后也有），
+    // 老任务回退读 task.started；再没有就按默认 provider/model 重试。
     const started = events.find((event) => event.type === 'task.started')
     const data = (started?.data ?? {}) as { provider?: unknown; model?: unknown }
+    const provider = original.provider ?? (typeof data.provider === 'string' && data.provider ? data.provider : undefined)
+    const model = original.model ?? (typeof data.model === 'string' && data.model ? data.model : undefined)
     const task = await this.enqueueTask(actor.id, {
       title: original.title,
       prompt: original.prompt,
       skill: original.skill,
-      ...(typeof data.provider === 'string' && data.provider ? { provider: data.provider } : {}),
-      ...(typeof data.model === 'string' && data.model ? { model: data.model } : {}),
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
     }, 'web')
     // 原任务曾被拒绝过审批时，这次重试是新请求，标记出来方便审计区分。
     const fromRejectedApproval = events.some(
@@ -746,16 +808,184 @@ export class Platform {
       origin,
       ...(alertSourceId ? { alertSourceId } : {}),
       ...(this.options.instanceId ? { runnerId: this.options.instanceId } : {}),
+      // 队列模式重启后 worker 只从库里读任务，模型选择必须一起落库。
+      ...(this.queueMode && selection.provider ? { provider: selection.provider } : {}),
+      ...(this.queueMode && selection.model ? { model: selection.model } : {}),
       createdAt: now,
       updatedAt: now,
     }
     await this.store.saveTask(task)
+    if (this.queueMode) {
+      // 先起 worker 再唤醒，保证进程刚启动后第一条任务也不会等到下一轮定时器。
+      this.startTaskWorkers()
+      this.wakeWorkers()
+      return structuredClone(task)
+    }
     const controller = new AbortController()
     this.controllers.set(task.id, controller)
     setImmediate(() => {
       void this.run(task, skill, controller, selection)
     })
     return structuredClone(task)
+  }
+
+  /**
+   * 启动持久化队列 worker：单调度器按并发上限领取任务，领取后不阻塞等待执行完成。
+   * 等待审批的任务不计入并发（任务已被审批挂起时不再占用模型/工具处理能力），
+   * 避免几个待审批变更把所有队列槽位长期占死。幂等，入队时也会兜底调用。
+   */
+  startTaskWorkers(): void {
+    if (!this.queueMode || this.workerStarted || this.options.workerEnabled === false) return
+    this.workerStarted = true
+    this.workerCapacity = clampInteger(this.options.taskWorkerConcurrency ?? 8, 1, 32)
+    const pollMs = clampInteger(this.options.taskQueuePollMs ?? 1000, 100, 60_000)
+    void this.workerLoop(pollMs)
+  }
+
+  /** 停止领取新任务；已经领取的任务继续跑完，避免关闭时把 running 任务留在库里。 */
+  async stopTaskWorkers(): Promise<void> {
+    this.workerStopping = true
+    this.wakeWorkers()
+  }
+
+  /** 任务 runner 标识；必须和 claimQueuedTask 写入的 runnerId 一致。 */
+  private taskRunnerId(): string {
+    return this.options.instanceId ?? 'local'
+  }
+
+  /**
+   * 开始写执行实例心跳。只有能领取任务的进程需要写；api 角色和关闭 worker 的进程不写，
+   * 否则主副本会以为任务还有人执行。幂等；启动回收之后再调用，避免刚回收的任务被误认存活。
+   */
+  startRunnerHeartbeat(): void {
+    if (!this.queueMode || this.options.workerEnabled === false || this.runnerHeartbeatTimer) return
+    const intervalMs = clampInteger(this.options.runnerHeartbeatMs ?? 10_000, 1_000, 60_000)
+    const runnerId = this.taskRunnerId()
+    const beat = (): void => {
+      void this.store
+        .heartbeatTaskRunner(runnerId, new Date().toISOString())
+        .catch((error) => log.warn('任务执行实例心跳写入失败', { runnerId, error }))
+    }
+    beat()
+    const timer = setInterval(beat, intervalMs)
+    timer.unref?.()
+    this.runnerHeartbeatTimer = timer
+  }
+
+  /**
+   * 停止心跳并清理本实例记录。只有确认没有未结束任务时才删除；
+   * 否则保留记录，让主副本在心跳过期后把任务标失败。
+   */
+  private async stopRunnerHeartbeat(): Promise<void> {
+    if (this.runnerHeartbeatTimer) {
+      clearInterval(this.runnerHeartbeatTimer)
+      this.runnerHeartbeatTimer = undefined
+    }
+    if (!this.queueMode || this.options.workerEnabled === false) return
+    try {
+      const stillMine = (await this.store.listActiveRunnerTasks()).some(
+        (task) => task.runnerId === this.taskRunnerId(),
+      )
+      if (!stillMine) await this.store.deleteTaskRunner(this.taskRunnerId())
+    } catch {
+      // 数据库不可用时保留心跳记录，走过期回收。
+    }
+  }
+
+  private async workerLoop(pollMs: number): Promise<void> {
+    while (!this.workerStopping) {
+      // 只有真正在执行的才算负载；等审批的任务由 parkTask 抵扣。
+      if (this.activeTasks - this.parkedTasks >= this.workerCapacity) {
+        await this.waitForWork(pollMs)
+        continue
+      }
+      let task: Task | undefined
+      try {
+        task = await this.store.claimQueuedTask(
+          this.taskRunnerId(),
+          new Date().toISOString(),
+        )
+      } catch (error) {
+        // 数据库瞬时不可用不能让 worker 热循环；等一个轮询周期再试。
+        incCounter('aiops_task_queue_claims_total', { result: 'error' })
+        log.warn('任务队列领取失败', { error })
+        await this.waitForWork(pollMs)
+        continue
+      }
+      incCounter('aiops_task_queue_claims_total', { result: task ? 'claimed' : 'empty' })
+      if (!task) {
+        await this.waitForWork(pollMs)
+        continue
+      }
+      this.activeTasks += 1
+      void this.executeClaimed(task).finally(() => {
+        this.activeTasks = Math.max(0, this.activeTasks - 1)
+        this.wakeWorkers()
+      })
+    }
+  }
+
+  /** 等待新任务唤醒或轮询超时；定时器 unref，不阻止进程退出。 */
+  private waitForWork(pollMs: number): Promise<void> {
+    if (this.workerStopping) return Promise.resolve()
+    return new Promise((resolve) => {
+      let settled = false
+      const finish = (): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        const index = this.workerWakers.indexOf(finish)
+        if (index >= 0) this.workerWakers.splice(index, 1)
+        resolve()
+      }
+      const timer = setTimeout(finish, pollMs)
+      timer.unref?.()
+      this.workerWakers.push(finish)
+    })
+  }
+
+  private wakeWorkers(): void {
+    for (const wake of this.workerWakers.splice(0)) wake()
+  }
+
+  /** 任务进入审批等待：抵扣一个并发额度，并唤醒调度器去领新任务。 */
+  private parkTask(): void {
+    this.parkedTasks += 1
+    this.wakeWorkers()
+  }
+
+  private unparkTask(): void {
+    this.parkedTasks = Math.max(0, this.parkedTasks - 1)
+  }
+
+  /** 执行一条已领取（库里已是 running）的任务；技能消失等启动前错误也要落失败，不能打死 worker。 */
+  private async executeClaimed(task: Task): Promise<void> {
+    const controller = new AbortController()
+    this.controllers.set(task.id, controller)
+    const selection: ModelSelection = {
+      ...(task.provider ? { provider: task.provider } : {}),
+      ...(task.model ? { model: task.model } : {}),
+    }
+    try {
+      const skill = selectSkill(this.options.skills, task.prompt, task.skill)
+      await this.run(task, skill, controller, selection)
+    } catch (error) {
+      task.status = 'failed'
+      task.error = error instanceof Error ? error.message : '任务失败'
+      try {
+        await this.emit(task, 'task.failed', { error: task.error })
+      } catch {
+        // 存储也写不进去时只能放弃；重启后 queued/running 回收会再处理。
+      }
+      this.notifyTaskFailed(task)
+      if (task.origin === 'alert') {
+        void this.alertCoordination.release(task.id)
+        void this.notifyAlertResult(task)
+      }
+    } finally {
+      this.controllers.delete(task.id)
+      this.discardLiveDelta(task.id)
+    }
   }
 
   /**
@@ -826,12 +1056,7 @@ export class Platform {
     const store = this.options.alertSources
     if (!store) return false
     const removed = await store.remove(id)
-    if (removed) {
-      this.alertRate.delete(id)
-      for (const key of this.alertSeen.keys()) {
-        if (key.startsWith(`${id}|`)) this.alertSeen.delete(key)
-      }
-    }
+    if (removed) this.alertCoordination.forgetSource(id)
     return removed
   }
 
@@ -869,7 +1094,7 @@ export class Platform {
     if (!source.enabled && !options.allowDisabled) {
       throw new PlatformError('告警接入已停用', 403, 'forbidden')
     }
-    this.assertAlertRate(source.id)
+    await this.alertCoordination.assertRate(source.id)
     const alerts = parseAlertPayload(source.format, payload)
     const firing = alerts.filter((alert) => alert.status === 'firing')
     if (firing.length === 0) {
@@ -879,32 +1104,24 @@ export class Platform {
     if (actionable.length === 0) {
       return { accepted: false, reason: 'below_threshold', alert: alertSummary(firing[0]) }
     }
-    const key = `${source.id}|${actionable.map((alert) => alert.fingerprint).sort().join(',')}`
-    const now = Date.now()
-    if (!options.skipDedupe) {
-      const previous = this.alertSeen.get(key)
-      if (previous !== undefined && now - previous < source.cooldownMs) {
-        return { accepted: false, reason: 'duplicate', alert: alertSummary(actionable[0]) }
-      }
-    }
-    const capacity = clampInteger(this.options.alertMaxConcurrency ?? 3, 1, 50)
-    if (this.alertActive >= capacity) {
-      return { accepted: false, reason: 'capacity', alert: alertSummary(actionable[0]) }
-    }
     const actor = this.actors.get(source.actorId)
     if (!actor || !isOperator(actor)) {
       throw new PlatformError('告警接入的归属账号不可用，请管理员重新选择', 409, 'conflict')
     }
+    const key = `${source.id}|${actionable.map((alert) => alert.fingerprint).sort().join(',')}`
+    if (!options.skipDedupe && (await this.alertCoordination.isDuplicate(key, source.cooldownMs))) {
+      return { accepted: false, reason: 'duplicate', alert: alertSummary(actionable[0]) }
+    }
+    const capacity = clampInteger(this.options.alertMaxConcurrency ?? 3, 1, 50)
+    const reservation = await this.alertCoordination.reserve(capacity)
+    if (!reservation) {
+      // 容量拒绝不应占用冷却，否则额度释放后同一条告警会被误当成重复。
+      await this.alertCoordination.forget(key)
+      return { accepted: false, reason: 'capacity', alert: alertSummary(actionable[0]) }
+    }
     const requested = this.alertSkill(source, actionable)
     const prompt = alertPrompt(actionable)
     const title = `告警排查：${actionable[0].name}`.slice(0, 80)
-    this.alertSeen.set(key, now)
-    if (this.alertSeen.size > 1000) {
-      for (const [seenKey, at] of this.alertSeen) {
-        if (now - at > 60 * 60 * 1000) this.alertSeen.delete(seenKey)
-      }
-    }
-    this.alertActive += 1
     try {
       const task = await this.enqueueTask(
         actor.id,
@@ -918,25 +1135,13 @@ export class Platform {
         'alert',
         source.id,
       )
+      await this.alertCoordination.commit(reservation, task.id)
       return { accepted: true, taskId: task.id, alert: alertSummary(actionable[0]) }
     } catch (error) {
-      this.alertActive -= 1
-      this.alertSeen.delete(key)
+      await this.alertCoordination.release(reservation)
+      await this.alertCoordination.forget(key)
       throw error
     }
-  }
-
-  private assertAlertRate(sourceId: string): void {
-    const now = Date.now()
-    const bucket = this.alertRate.get(sourceId)
-    if (!bucket || now >= bucket.resetAt) {
-      this.alertRate.set(sourceId, { count: 1, resetAt: now + 60_000 })
-      return
-    }
-    if (bucket.count >= 60) {
-      throw new PlatformError('告警请求过于频繁', 429, 'too_many_requests')
-    }
-    bucket.count += 1
   }
 
   private assertAlertActor(value: unknown): void {
@@ -1096,29 +1301,114 @@ export class Platform {
       (task) =>
         (task.origin === 'web' || task.origin === 'alert') &&
         (!instanceId || task.runnerId === instanceId) &&
-        (task.status === 'queued' || task.status === 'running' || task.status === 'awaiting_approval'),
+        (task.status === 'running' ||
+          task.status === 'awaiting_approval' ||
+          // 队列模式下排队任务已经落库，重启后由 worker 继续执行；进程内模式没人会再跑它。
+          (task.status === 'queued' && !this.queueMode)),
     )
     if (stale.length === 0) return 0
-    const staleIds = new Set(stale.map((task) => task.id))
+    let recovered = 0
     for (const task of stale) {
-      task.status = 'failed'
-      task.error = '平台重启，任务中断'
-      task.updatedAt = now
-      await this.store.saveTask(task)
-      await this.store.appendEvent({
-        id: nid('evt'),
-        taskId: task.id,
-        type: 'task.failed',
-        at: now,
-        data: { error: task.error },
-      })
-      if (task.origin === 'alert') void this.notifyAlertResult(task)
+      if (await this.failInterruptedTask(task, RESTART_INTERRUPT, 'restart')) recovered += 1
     }
+    return recovered
+  }
+
+  /**
+   * 孤儿任务回收：主副本定期检查执行实例心跳，把执行者已经消失的 running/awaiting_approval
+   * 任务标失败并作废挂起审批。只认「心跳记录存在但已过期」的情况：
+   * 没有心跳记录的旧版本任务不动，避免滚动升级期间误杀仍在旧进程里执行的任务。
+   */
+  async reapOrphanTasks(now = new Date()): Promise<number> {
+    const staleMs = clampInteger(this.options.runnerStaleMs ?? 60_000, 3_000, 3_600_000)
+    const cutoff = new Date(now.getTime() - staleMs).toISOString()
+    const runners = await this.store.listTaskRunners()
+    const dead = new Set(
+      runners.filter((runner) => runner.lastSeenAt < cutoff).map((runner) => runner.runnerId),
+    )
+    if (dead.size === 0) return 0
+    const active = await this.store.listActiveRunnerTasks()
+    let reaped = 0
+    for (const task of active) {
+      if (!task.runnerId || !dead.has(task.runnerId)) continue
+      // 理论上本实例心跳刚写过，不会命中；显式排除，避免时钟偏差误杀。
+      if (task.runnerId === this.taskRunnerId()) continue
+      if (await this.failInterruptedTask(task, ORPHAN_INTERRUPT, 'orphan')) reaped += 1
+    }
+    // 保留最近下线实例的心跳用于排查，只清理过期很久的记录。
+    const pruneCutoff = new Date(now.getTime() - Math.max(staleMs * 10, 600_000)).toISOString()
+    await this.store.pruneTaskRunnersBefore(pruneCutoff).catch((error) =>
+      log.warn('执行实例心跳清理失败', { error }),
+    )
+    if (reaped > 0) incCounter('aiops_task_orphans_reaped_total', {})
+    return reaped
+  }
+
+  /**
+   * 把中断任务收尾成 failed：写事件、作废挂起审批、释放告警并发槽、按需通知。
+   * 幂等：任务已经是终态时直接跳过，回收、心跳超时和停机收尾可能同时命中同一条任务。
+   */
+  private async failInterruptedTask(
+    task: Task,
+    reason: string,
+    cause: 'restart' | 'orphan' | 'shutdown',
+  ): Promise<boolean> {
+    const latest = (await this.store.getTask(task.id)) ?? task
+    if (TERMINAL.has(latest.status)) return false
+    latest.status = 'failed'
+    latest.error = reason
+    await this.emit(latest, 'task.failed', { error: reason })
+    await this.rejectPendingApprovals(latest.id, reason)
+    incCounter('aiops_task_interrupted_total', { cause })
+    if (cause !== 'restart') this.notifyTaskFailed(latest)
+    if (latest.origin === 'alert') {
+      void this.alertCoordination.release(latest.id)
+      void this.notifyAlertResult(latest)
+    }
+    return true
+  }
+
+  /** 任务已经中断，挂起的变更审批不可能再被本地 runner 续跑，统一以 system 拒绝。 */
+  private async rejectPendingApprovals(taskId: string, reason: string): Promise<void> {
+    const now = new Date().toISOString()
     for (const approval of await this.store.listApprovals()) {
-      if (approval.status !== 'pending' || !staleIds.has(approval.taskId)) continue
-      await this.store.decideApproval(approval.id, 'rejected', 'system', now, '平台重启，任务中断')
+      if (approval.status !== 'pending' || approval.taskId !== taskId) continue
+      await this.store.decideApproval(approval.id, 'rejected', 'system', now, reason)
     }
-    return stale.length
+  }
+
+  /**
+   * 优雅退出：停止领取新任务，等待 drainMs 让运行中的任务自然结束；
+   * 超时后中止控制器，把任务标成 failed（不是用户取消），并作废挂起审批。
+   * 返回被中止的任务数。关闭顺序由调用方保证：先 shutdownTasks，再 close。
+   */
+  async shutdownTasks(drainMs = this.options.taskDrainMs ?? 15_000): Promise<number> {
+    if (this.shuttingDown) return 0
+    this.shuttingDown = true
+    this.workerStopping = true
+    this.wakeWorkers()
+    const waitMs = clampInteger(drainMs, 0, 600_000)
+    const deadline = Date.now() + waitMs
+    while (this.activeTasks > 0 && Date.now() < deadline) {
+      // 睡眠不超过剩余窗口，避免小 drainMs 被 200ms 粒度拖过期限。
+      const slice = Math.min(200, Math.max(1, deadline - Date.now()))
+      await new Promise((resolve) => setTimeout(resolve, slice))
+    }
+    const interrupted = this.activeTasks
+    for (const controller of this.controllers.values()) controller.abort()
+    // 给 run() 一点时间把中止转成 failed 事件；挂死的工具调用不再无限等。
+    const graceDeadline = Date.now() + 5_000
+    while (this.activeTasks > 0 && Date.now() < graceDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    for (const taskId of [...this.controllers.keys()]) {
+      const task = await this.store.getTask(taskId).catch(() => undefined)
+      if (task) await this.failInterruptedTask(task, SHUTDOWN_INTERRUPT, 'shutdown').catch(() => false)
+    }
+    if (interrupted > 0) {
+      log.warn('停机时仍有任务在执行，已中止', { interrupted, drainMs: waitMs })
+    }
+    return interrupted
   }
 
   /**
@@ -1222,9 +1512,10 @@ export class Platform {
   }
 
   async listEvents(actorId: string, taskId: string, after?: string): Promise<TaskEvent[]> {
-    await this.getTask(actorId, taskId)
+    const task = await this.getTask(actorId, taskId)
     const events: TaskEvent[] = (await this.store.eventsFor(taskId)).map((event) => structuredClone(event))
-    const live = this.liveDeltas.get(taskId)
+    // 终态任务不再展示实时片段，省一次 Redis 读；运行中的任务从 Redis 合并 worker 进程的输出。
+    const live = TERMINAL.has(task.status) ? undefined : await this.readLiveDelta(taskId)
     const liveEvent: TaskEvent | undefined = live
       ? {
           id: `live:${taskId}:${live.seq}`,
@@ -1516,6 +1807,40 @@ export class Platform {
     this.refreshToolRisks()
   }
 
+  /**
+   * 多副本配置同步：MCP 连接或工具策略被其他副本修改后，本进程要重建工具、
+   * 重新应用风险覆盖。只比对签名，没变化不碰上游连接。
+   */
+  async syncSharedConfig(): Promise<void> {
+    if (this.options.mcpStore) {
+      const servers = await this.options.mcpStore.list()
+      const signature = createHash('sha256').update(JSON.stringify(servers)).digest('hex')
+      if (this.sharedConfigSignature === undefined) {
+        this.sharedConfigSignature = signature
+      } else if (signature !== this.sharedConfigSignature) {
+        this.sharedConfigSignature = signature
+        try {
+          await this.reloadTools()
+        } catch (error) {
+          // 上游暂时不可达时保留旧工具集，下一轮继续尝试。
+          log.warn('多副本 MCP 配置同步失败', { error })
+        }
+      }
+    }
+    if (this.options.toolPolicies) {
+      const policies = await this.options.toolPolicies.list()
+      const signature = createHash('sha256').update(JSON.stringify(policies)).digest('hex')
+      if (this.sharedPolicySignature === undefined) {
+        this.sharedPolicySignature = signature
+      } else if (signature !== this.sharedPolicySignature) {
+        this.sharedPolicySignature = signature
+        this.policies = policies
+        this.policiesLoaded = true
+        this.refreshToolRisks()
+      }
+    }
+  }
+
   async listToolPolicies(actorId: string): Promise<ToolPolicyView[]> {
     this.requireActor(actorId)
     await this.ensurePolicies()
@@ -1614,15 +1939,26 @@ export class Platform {
     }
   }
 
-  /** 最近一次 SSH 连接测试结果，按资产名索引；进程内缓存，重启即清空。 */
+  /** 最近一次 SSH 连接测试结果，按资产名索引；有 MySQL 时落库共享，内存模式只在进程内。 */
   listAssetProbes(actorId: string): Record<string, AssetProbeResult> {
     this.requireActor(actorId)
     return Object.fromEntries(this.assetProbes)
   }
 
+  /**
+   * 从存储同步资产探测结果。多副本部署时只有选主副本探测，
+   * 其他副本靠定时刷新拿到同一份结果。
+   */
+  async refreshAssetProbes(): Promise<void> {
+    const results = await this.store.listAssetProbes()
+    this.assetProbes.clear()
+    for (const result of results) this.assetProbes.set(result.name, result)
+  }
+
   /** 资产或凭证变化后清掉对应缓存，避免页面和模型拿旧的「可连接」状态。 */
   private dropAssetProbe(name: string): void {
     this.assetProbes.delete(name)
+    void this.store.deleteAssetProbe(name).catch((error) => log.warn('资产探测缓存清理失败', { name, error }))
   }
 
   /**
@@ -1705,6 +2041,15 @@ export class Platform {
           clearTimeout(timer)
         }
       })
+      // 结果落库供其他副本和重启后的页面复用；deleted 资产的旧记录一并清掉。
+      for (const result of results) {
+        await this.store.saveAssetProbe(result).catch((error) => {
+          log.warn('资产探测结果落库失败', { name: result.name, error })
+        })
+      }
+      await this.store.pruneAssetProbes([...keep]).catch((error) => {
+        log.warn('资产探测结果清理失败', { error })
+      })
       if (newlyDown.length) this.notifyAssetConnectionAbnormal(newlyDown, checkedAt)
       return { checkedAt, results }
     } finally {
@@ -1722,7 +2067,7 @@ export class Platform {
       try {
         if (await this.options.assets.remove(name)) {
           deleted.push(name)
-          this.assetProbes.delete(name)
+          this.dropAssetProbe(name)
         } else {
           failed.push({ name, error: '资产不存在' })
         }
@@ -2125,22 +2470,30 @@ export class Platform {
       const latencyMs = Date.now() - started
       const probe = result as { host: string; port: number }
       // 手动测试也刷新状态列，页面上「测试连接」成功后不必等下一轮后台探测。
-      this.assetProbes.set(name, {
+      const probeResult: AssetProbeResult = {
         name,
         status: 'up',
         checkedAt: new Date().toISOString(),
         target: `${probe.host}:${probe.port}`,
         latencyMs,
+      }
+      this.assetProbes.set(name, probeResult)
+      await this.store.saveAssetProbe(probeResult).catch((error) => {
+        log.warn('资产探测结果落库失败', { name, error })
       })
       return { ...(result as { ok: true; host: string; port: number; user: string; hostKeyFingerprint?: string; jumps?: string[] }), latencyMs }
     } catch (error) {
       const message = describeSshConnectError(error)
       const blocked = await assetSshBlockedReason(asset, this.options.credentials)
-      this.assetProbes.set(name, {
+      const probeResult: AssetProbeResult = {
         name,
         status: blocked ? 'unknown' : 'down',
         checkedAt: new Date().toISOString(),
         ...(blocked ? { error: blocked, blockedReason: blocked } : { error: message }),
+      }
+      this.assetProbes.set(name, probeResult)
+      await this.store.saveAssetProbe(probeResult).catch((error) => {
+        log.warn('资产探测结果落库失败', { name, error })
       })
       throw new PlatformError(message, 502, 'ssh_unreachable')
     }
@@ -2274,8 +2627,15 @@ export class Platform {
     }
   }
 
-  /** 优雅退出：关闭上游 MCP session 和数据库连接池；出错只记录，不阻塞退出。 */
+  /** 优雅退出：先停止领取新任务，再关闭上游 MCP session 和数据库连接池。 */
+  /** 已领取、仍在执行的任务数；worker 优雅退出时用来等待收尾。 */
+  activeTaskCount(): number {
+    return this.activeTasks
+  }
+
   async close(): Promise<void> {
+    await this.stopTaskWorkers()
+    await this.stopRunnerHeartbeat()
     const closers = [
       this.disposeTools,
       ...[...this.health.values()].map((state) => state.close),
@@ -2307,6 +2667,7 @@ export class Platform {
         failures: server.failures,
         ...(server.reviewRequired ? { reviewRequired: true } : {}),
       })),
+      ...(this.store.poolStats ? { pool: this.store.poolStats() } : {}),
     }
   }
 
@@ -2446,6 +2807,10 @@ export class Platform {
    * 巡检每个已配置的 MCP server：成功则对比工具签名，有变化或此前失败时热替换该 server 的工具；
    * 连续失败达到阈值时摘除该 server 的工具并记入 mcpErrors。恢复后下一次巡检自动注册回来。
    */
+  private leaderOnly(): boolean {
+    return !this.options.isLeader || this.options.isLeader()
+  }
+
   async checkMcpHealth(): Promise<McpServerHealth[]> {
     if (!this.options.buildServerTools || this.healthRunning) return this.healthList()
     this.healthRunning = true
@@ -2500,13 +2865,13 @@ export class Platform {
             void built.close?.().catch(() => undefined)
             this.health.set(server.name, { ...baseState, close: previous?.close })
           }
-          if (previous && !previous.ok) {
+          if (previous && !previous.ok && this.leaderOnly()) {
             this.notify('mcp.recovered', '上游 MCP 已恢复', `server ${server.name} 恢复可用，工具已重新注册。`, server.name, {
               server: server.name,
             })
             this.audit('mcp_recovered', { server: server.name })
           }
-          if (reviewRequired && !previous?.reviewRequired) {
+          if (reviewRequired && !previous?.reviewRequired && this.leaderOnly()) {
             const changes = changedTools ?? { added: [], removed: [], updated: [] }
             this.notify(
               'mcp.tools_changed',
@@ -2543,7 +2908,7 @@ export class Platform {
             ...(previous?.reviewRequired ? { reviewRequired: true, changedTools: previous.changedTools } : {}),
             close: previous?.close,
           })
-          if (!ok && previous?.ok) {
+          if (!ok && previous?.ok && this.leaderOnly()) {
             this.notify(
               'mcp.unhealthy',
               '上游 MCP 不可用',
@@ -2957,7 +3322,12 @@ export class Platform {
   ): Promise<void> {
     const signal = controller.signal
     try {
-      if (halted(task, signal)) return
+      if (halted(task, signal)) {
+        if (this.shuttingDown) {
+          await this.failInterruptedTask(task, SHUTDOWN_INTERRUPT, 'shutdown').catch(() => false)
+        }
+        return
+      }
       task.status = 'running'
       const resolved = await this.resolveModel(selection)
       // 告警是任意内容的自动排查，固定 playbook 不适用；没有模型就别占用队列。
@@ -2975,13 +3345,23 @@ export class Platform {
       const result = resolved
         ? await this.runAgent(task, skill, resolved, signal)
         : await this.runPlaybook(task, skill, signal)
-      if (halted(task, signal)) return
+      if (halted(task, signal)) {
+        // 停机中止是系统中断，不是用户取消；必须标失败，用户才知道任务没跑完。
+        if (this.shuttingDown) {
+          await this.failInterruptedTask(task, SHUTDOWN_INTERRUPT, 'shutdown').catch(() => false)
+        }
+        return
+      }
       task.result = result
       task.status = 'succeeded'
       await this.emit(task, 'task.completed', { result: task.result })
       if (task.origin === 'alert') void this.notifyAlertResult(task)
     } catch (error) {
       if (halted(task, signal)) {
+        if (this.shuttingDown) {
+          await this.failInterruptedTask(task, SHUTDOWN_INTERRUPT, 'shutdown').catch(() => false)
+          return
+        }
         if (task.status !== 'cancelled') {
           task.status = 'cancelled'
           await this.emit(task, 'task.cancelled', {})
@@ -2995,8 +3375,8 @@ export class Platform {
       if (task.origin === 'alert') void this.notifyAlertResult(task)
     } finally {
       this.controllers.delete(task.id)
-      this.liveDeltas.delete(task.id)
-      if (task.origin === 'alert') this.alertActive = Math.max(0, this.alertActive - 1)
+      this.discardLiveDelta(task.id)
+      if (task.origin === 'alert') void this.alertCoordination.release(task.id)
     }
   }
 
@@ -3184,11 +3564,18 @@ export class Platform {
         auditId: outcome.auditId,
       })
       this.notifyApprovalPending(approvalId, tool, task.id, task.ownerId)
-      const decision = await this.gate.wait(
-        approvalId,
-        () => this.store.getApproval(approvalId),
-        signal,
-      )
+      // 等审批期间不占 worker 并发：放行调度器继续领取其它任务，审批结论回来再恢复。
+      this.parkTask()
+      let decision: Approval
+      try {
+        decision = await this.gate.wait(
+          approvalId,
+          () => this.store.getApproval(approvalId),
+          signal,
+        )
+      } finally {
+        this.unparkTask()
+      }
       if (halted(task, signal)) {
         return { status: 'denied', reason: '任务已取消', auditId: outcome.auditId }
       }
@@ -3365,23 +3752,72 @@ export class Platform {
     await this.emitWith(this.store, task, type, data)
   }
 
-  /** 更新当前步骤的实时文本；只改内存，不写 MySQL。 */
+  /** 更新当前步骤的实时文本；写进程内缓存，配了 Redis 时同步给其他副本，不写 MySQL。 */
   private updateLiveDelta(task: Task, text: string): void {
     if (!text) return
-    const previous = this.liveDeltas.get(task.id)
-    this.liveDeltas.set(task.id, {
-      text,
-      at: new Date().toISOString(),
-      seq: (previous?.seq ?? 0) + 1,
+    // 用毫秒时间戳做序号，进程重启后游标仍然单调，不会让客户端卡在旧的 live 事件上。
+    const delta = { text, at: new Date().toISOString(), seq: Date.now() }
+    this.liveDeltas.set(task.id, delta)
+    const redis = this.redis
+    if (!redis) return
+    if (!redis.isReady()) {
+      redis.recordFallback('live_delta')
+      return
+    }
+    // 每次更新续期；写命令在同一个连接上按调用顺序执行，后到的完整文本覆盖先到的。
+    void redis.set(`live:${task.id}`, JSON.stringify(delta), this.liveDeltaTtlMs).catch(() => {
+      redis.recordFallback('live_delta')
     })
   }
 
-  /** 步骤结束：把该步骤的完整文本落一条事件，然后清掉内存里的实时片段。 */
+  /** 读取实时片段：优先 Redis（worker 进程可能不在本机），Redis 没数据时回退本进程缓存。 */
+  private async readLiveDelta(taskId: string): Promise<{ text: string; at: string; seq: number } | undefined> {
+    const redis = this.redis
+    if (!redis) return this.liveDeltas.get(taskId)
+    if (!redis.isReady()) {
+      redis.recordFallback('live_delta')
+      return this.liveDeltas.get(taskId)
+    }
+    try {
+      const raw = await redis.get(`live:${taskId}`)
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<{ text: string; at: string; seq: number }>
+        if (typeof parsed.text === 'string' && typeof parsed.at === 'string' && typeof parsed.seq === 'number') {
+          return { text: parsed.text, at: parsed.at, seq: parsed.seq }
+        }
+      }
+    } catch {
+      redis.recordFallback('live_delta')
+    }
+    return this.liveDeltas.get(taskId)
+  }
+
+  /** 步骤结束：把该步骤的完整文本落一条事件，然后清掉内存和 Redis 里的实时片段。 */
   private async persistLiveDelta(task: Task): Promise<void> {
     const live = this.liveDeltas.get(task.id)
     this.liveDeltas.delete(task.id)
+    await this.clearRedisLiveDelta(task.id)
     if (!live?.text) return
     await this.emitEventOnly(task, 'model.delta', { text: live.text })
+  }
+
+  /** 任务结束或取消时丢弃实时片段；失败只计数，残留会由 Redis TTL 清掉。 */
+  private discardLiveDelta(taskId: string): void {
+    this.liveDeltas.delete(taskId)
+    void this.clearRedisLiveDelta(taskId)
+  }
+
+  private async clearRedisLiveDelta(taskId: string): Promise<void> {
+    const redis = this.redis
+    if (!redis?.isReady()) {
+      redis?.recordFallback('live_delta')
+      return
+    }
+    try {
+      await redis.del(`live:${taskId}`)
+    } catch {
+      redis.recordFallback('live_delta')
+    }
   }
 
   /** 高频事件（流式增量）只写事件，不反复保存任务。 */

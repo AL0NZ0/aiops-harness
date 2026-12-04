@@ -90,6 +90,15 @@ docker compose exec <认证容器名> sh -c 'wget -S -O /dev/null http://127.0.0
 - HTTPS 由反代终结时，`AIOPS_PUBLIC_URL` 用 `https://...`，并设置 `AIOPS_COOKIE_SECURE=1`、`AIOPS_TRUST_PROXY=1`，保证平台端口只能从反代访问。
 - 告警排查会把日志、`describe` 和指标输出发给模型 provider；上线前确认数据合规和外发策略。
 
+## 高可用形态
+
+单机 Compose 不是高可用：平台、MySQL、Redis 都在一台主机上。
+
+- 拆进程：`.env` 设 `AIOPS_ROLE='api'`，用 `--profile worker up -d` 起独立 worker；这改善资源隔离，不解决主机故障。
+- MySQL：用托管故障切换端点，或 `deploy/mysql-ha/` 的 MySQL 8.4 主从 + HAProxy 手动切换模板；平台只连写入口。
+- Redis：配 `AIOPS_REDIS_SENTINELS` 跟随 Sentinel master；`AIOPS_REDIS_REQUIRED=1` 时 Redis 故障会摘流量。
+- 跨主机多副本需要 K8s `overlays/multi-replica/` 或其他编排；Compose 不做跨主机调度。
+
 ## 升级和停止
 
 ```sh
