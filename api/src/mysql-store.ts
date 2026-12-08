@@ -93,12 +93,13 @@ class MySqlBase implements StoreTx {
     await this.run(
       `INSERT INTO tasks
         (id, session_id, owner_id, title, prompt, skill, status, origin, runner_id, alert_source_id,
-         provider, model, created_at, updated_at, result, error, \`usage\`)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         incident_id, provider, model, created_at, updated_at, result, error, \`usage\`)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE
         session_id=VALUES(session_id), owner_id=VALUES(owner_id), title=VALUES(title),
         prompt=VALUES(prompt), skill=VALUES(skill), status=VALUES(status), origin=VALUES(origin),
         runner_id=VALUES(runner_id), alert_source_id=VALUES(alert_source_id),
+        incident_id=VALUES(incident_id),
         provider=VALUES(provider), model=VALUES(model),
         created_at=VALUES(created_at), updated_at=VALUES(updated_at),
         result=VALUES(result), error=VALUES(error), \`usage\`=VALUES(\`usage\`)`,
@@ -113,6 +114,7 @@ class MySqlBase implements StoreTx {
         task.origin ?? null,
         task.runnerId ?? null,
         task.alertSourceId ?? null,
+        task.incidentId ?? null,
         task.provider ?? null,
         task.model ?? null,
         task.createdAt,
@@ -728,6 +730,14 @@ export class MySqlStore extends MySqlBase implements Store, AuthStore {
             await this.ensureColumn('tasks', 'model', 'VARCHAR(128) NULL')
           },
         },
+        {
+          version: 12,
+          run: async () => {
+            // 告警事件聚合：同一事件可能跨多个 webhook，事件号随任务落库便于展示和关闭。
+            await this.ensureColumn('tasks', 'incident_id', 'VARCHAR(64) NULL')
+            await this.ensureIndex('tasks', 'idx_tasks_incident', '(incident_id)')
+          },
+        },
       ]
       for (const migration of migrations) {
         if (applied.has(migration.version)) continue
@@ -1278,6 +1288,7 @@ function taskOf(row: RowDataPacket): Task {
     ...(row.origin ? { origin: String(row.origin) as TaskOrigin } : {}),
     ...(row.runner_id ? { runnerId: String(row.runner_id) } : {}),
     ...(row.alert_source_id ? { alertSourceId: String(row.alert_source_id) } : {}),
+    ...(row.incident_id ? { incidentId: String(row.incident_id) } : {}),
     ...(row.provider ? { provider: String(row.provider) } : {}),
     ...(row.model ? { model: String(row.model) } : {}),
     createdAt: String(row.created_at),

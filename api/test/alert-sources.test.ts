@@ -406,6 +406,220 @@ test('告警 webhook：管理员创建后按严重级别、去重和归属发起
   }
 })
 
+test('告警事件聚合：同一拓扑的后续 webhook 加入原事件，不重复建任务', async () => {
+  const { dir, cleanup } = await tempDir()
+  const store = new AlertSourceStore(path.join(dir, 'alert-sources.json'))
+  const created = await store.create({
+    name: '聚合测试',
+    format: 'nightingale',
+    actorId: 'alice',
+    cooldownMs: 0,
+    aggregationWindowMs: 300_000,
+    aggregationMaxAlerts: 20,
+  })
+  const ctx = await boot({ store, model: slowModel(300), alertMaxConcurrency: 3 })
+  try {
+    const first = await hook(
+      ctx.base,
+      created.source.id,
+      created.token,
+      nightingalePayload({ rule_name: 'Pod 重启过多', hash: 'fp-a' }),
+    )
+    assert.equal(first.body.accepted, true)
+    assert.ok(first.body.incidentId)
+    assert.equal(first.body.items?.[0]?.joined, false)
+
+    // 同一 namespace/workload 的另一条告警：加入原事件，共用同一条任务。
+    const second = await hook(
+      ctx.base,
+      created.source.id,
+      created.token,
+      nightingalePayload({ rule_name: 'CPU 使用率高', hash: 'fp-b' }),
+    )
+    assert.equal(second.body.accepted, true)
+    assert.equal(second.body.taskId, first.body.taskId)
+    assert.equal(second.body.incidentId, first.body.incidentId)
+    assert.equal(second.body.items?.[0]?.joined, true)
+    assert.equal(second.body.items?.[0]?.alerts, 1)
+
+    // 不同 workload 是另一个事件，必须单独建任务。
+    const other = await hook(
+      ctx.base,
+      created.source.id,
+      created.token,
+      nightingalePayload({
+        rule_name: '支付延迟',
+        hash: 'fp-c',
+        tags: 'cluster=prod,namespace=shop,workload=payment-api',
+      }),
+    )
+    assert.equal(other.body.accepted, true)
+    assert.notEqual(other.body.taskId, first.body.taskId)
+    assert.notEqual(other.body.incidentId, first.body.incidentId)
+
+    const task = await ctx.platform.waitUntil(first.body.taskId as string, (item) => item.status === 'succeeded')
+    assert.equal(task.incidentId, first.body.incidentId)
+    const events = await api(ctx.base, 'alice', 'GET', `/api/tasks/${encodeURIComponent(task.id)}/events`)
+    const joined = (events.body.events as Array<{ type: string; data?: Record<string, unknown> }>).find(
+      (item) => item.type === 'alert.incident.joined',
+    )
+    assert.equal(joined?.data?.incidentId, first.body.incidentId)
+    assert.equal(joined?.data?.count, 2)
+    assert.equal((joined?.data?.alerts as Array<{ name: string }>)[0]?.name, 'CPU 使用率高')
+
+    await ctx.platform.waitUntil(other.body.taskId as string, (item) => item.status === 'succeeded')
+    // 任务结束后事件关闭；窗口内同组的新告警重新建事件，不会追加到已完成任务。
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const afterDone = await hook(
+      ctx.base,
+      created.source.id,
+      created.token,
+      nightingalePayload({ rule_name: 'Pod 再次重启', hash: 'fp-d' }),
+    )
+    assert.equal(afterDone.body.accepted, true)
+    assert.notEqual(afterDone.body.taskId, first.body.taskId)
+    assert.notEqual(afterDone.body.incidentId, first.body.incidentId)
+    await ctx.platform.waitUntil(afterDone.body.taskId as string, (item) => item.status === 'succeeded')
+  } finally {
+    await ctx.close()
+    await cleanup()
+  }
+})
+
+test('告警事件聚合：同一 webhook 内按拓扑拆分，无标签告警跨请求不合并', async () => {
+  const { dir, cleanup } = await tempDir()
+  const store = new AlertSourceStore(path.join(dir, 'alert-sources.json'))
+  const created = await store.create({
+    name: '批量聚合',
+    format: 'nightingale',
+    actorId: 'alice',
+    cooldownMs: 0,
+  })
+  const ctx = await boot({ store, model: slowModel(250), alertMaxConcurrency: 5 })
+  try {
+    const batch = await hook(ctx.base, created.source.id, created.token, [
+      nightingalePayload({ rule_name: 'Pod 重启过多', hash: 'batch-a' }),
+      nightingalePayload({ rule_name: 'Pod OOMKilled', hash: 'batch-b' }),
+      nightingalePayload({
+        rule_name: '支付延迟',
+        hash: 'batch-c',
+        tags: 'cluster=prod,namespace=shop,workload=payment-api',
+      }),
+    ])
+    assert.equal(batch.body.accepted, true)
+    assert.equal(batch.body.items?.length, 2)
+    const restart = batch.body.items?.find((item: any) => item.group?.label === 'shop/checkout-api')
+    assert.equal(restart?.alerts, 2)
+    const task = await ctx.platform.waitUntil(restart.taskId, (item) => item.status === 'succeeded')
+    assert.match(task.prompt, /Pod 重启过多/)
+    assert.match(task.prompt, /Pod OOMKilled/)
+    assert.match(task.prompt, /事件聚合任务/)
+    assert.match(task.title, /shop\/checkout-api（2 条）/)
+
+    // 没有 node/namespace+workload/service 的告警各自独立，不因为同一接入源就并到一起。
+    const plain = nightingalePayload({ rule_name: '磁盘告警', hash: 'plain-a', tags: 'pod=demo-a' })
+    const plainOther = nightingalePayload({ rule_name: '磁盘告警', hash: 'plain-b', tags: 'pod=demo-b' })
+    const first = await hook(ctx.base, created.source.id, created.token, plain)
+    const second = await hook(ctx.base, created.source.id, created.token, plainOther)
+    assert.equal(first.body.incidentId, undefined)
+    assert.equal(second.body.incidentId, undefined)
+    assert.notEqual(first.body.taskId, second.body.taskId)
+    await ctx.platform.waitUntil(first.body.taskId as string, (item) => item.status === 'succeeded')
+    await ctx.platform.waitUntil(second.body.taskId as string, (item) => item.status === 'succeeded')
+  } finally {
+    await ctx.close()
+    await cleanup()
+  }
+})
+
+test('告警去重按 fingerprint：批量里混有旧告警时只处理新告警', async () => {
+  const { dir, cleanup } = await tempDir()
+  const store = new AlertSourceStore(path.join(dir, 'alert-sources.json'))
+  const created = await store.create({ name: '逐条去重', format: 'nightingale', actorId: 'alice' })
+  const ctx = await boot({ store, model: finalModel(), alertMaxConcurrency: 5 })
+  try {
+    const first = await hook(ctx.base, created.source.id, created.token, nightingalePayload({ hash: 'old' }))
+    assert.equal(first.body.accepted, true)
+    await ctx.platform.waitUntil(first.body.taskId as string, (item) => item.status === 'succeeded')
+
+    const mixed = await hook(ctx.base, created.source.id, created.token, [
+      nightingalePayload({ rule_name: '旧告警', hash: 'old' }),
+      nightingalePayload({ rule_name: '新告警', hash: 'new' }),
+    ])
+    assert.equal(mixed.body.accepted, true)
+    assert.equal(mixed.body.items?.length, 1)
+    assert.equal(mixed.body.items?.[0]?.alerts, 1)
+    const task = await ctx.platform.waitUntil(mixed.body.taskId as string, (item) => item.status === 'succeeded')
+    assert.match(task.prompt, /新告警/)
+    assert.doesNotMatch(task.prompt, /旧告警/)
+  } finally {
+    await ctx.close()
+    await cleanup()
+  }
+})
+
+test('聚合关闭时保持一个 webhook 一条任务，测试按钮不加入已有事件', async () => {
+  const { dir, cleanup } = await tempDir()
+  const store = new AlertSourceStore(path.join(dir, 'alert-sources.json'))
+  const created = await store.create({
+    name: '关闭聚合',
+    format: 'nightingale',
+    actorId: 'alice',
+    aggregationWindowMs: 0,
+    cooldownMs: 0,
+  })
+  const ctx = await boot({ store, model: slowModel(200), alertMaxConcurrency: 5 })
+  try {
+    const batch = await hook(ctx.base, created.source.id, created.token, [
+      nightingalePayload({ rule_name: 'A', hash: 'off-a' }),
+      nightingalePayload({
+        rule_name: 'B',
+        hash: 'off-b',
+        tags: 'cluster=prod,namespace=shop,workload=payment-api',
+      }),
+    ])
+    assert.equal(batch.body.accepted, true)
+    assert.equal(batch.body.items?.length, 1)
+    assert.equal(batch.body.items?.[0]?.alerts, 2)
+    assert.equal(batch.body.incidentId, undefined)
+    await ctx.platform.waitUntil(batch.body.taskId as string, (item) => item.status === 'succeeded')
+
+    const createdWithAggregation = await store.create({ name: '测试不聚合', format: 'nightingale', actorId: 'alice' })
+    const live = await hook(
+      ctx.base,
+      createdWithAggregation.source.id,
+      createdWithAggregation.token,
+      nightingalePayload({ hash: 'live-one' }),
+    )
+    assert.ok(live.body.incidentId)
+    const test1 = await api(
+      ctx.base,
+      'root',
+      'POST',
+      `/api/alert-sources/${encodeURIComponent(createdWithAggregation.source.id)}/test`,
+      {},
+    )
+    const test2 = await api(
+      ctx.base,
+      'root',
+      'POST',
+      `/api/alert-sources/${encodeURIComponent(createdWithAggregation.source.id)}/test`,
+      {},
+    )
+    assert.equal(test1.body.accepted, true)
+    assert.equal(test2.body.accepted, true)
+    assert.equal(test1.body.incidentId, undefined)
+    assert.equal(test2.body.incidentId, undefined)
+    assert.notEqual(test1.body.taskId, test2.body.taskId)
+    await ctx.platform.waitUntil(live.body.taskId as string, (item) => item.status === 'succeeded')
+    await ctx.platform.waitUntil(test1.body.taskId as string, (item) => item.status === 'succeeded')
+    await ctx.platform.waitUntil(test2.body.taskId as string, (item) => item.status === 'succeeded')
+  } finally {
+    await ctx.close()
+    await cleanup()
+  }
+})
+
 test('告警接入保存校验通知渠道存在，引用中的 webhook 不能删除', async () => {
   const { dir, cleanup } = await tempDir()
   const notifications = new NotificationStore(
@@ -506,6 +720,16 @@ test('配 Redis 时告警去重和并发槽跨副本共享', {
   try {
     const first = await hook(a.base, one.source.id, one.token, nightingalePayload({ hash: 'cross-a' }))
     assert.equal(first.body.accepted, true)
+    // 另一个副本在同一拓扑分组里发来的新告警，通过 Redis 事件状态加入原任务。
+    const joined = await hook(
+      b.base,
+      one.source.id,
+      one.token,
+      nightingalePayload({ rule_name: 'CPU 使用率高', hash: 'cross-a2' }),
+    )
+    assert.equal(joined.body.accepted, true)
+    assert.equal(joined.body.taskId, first.body.taskId)
+    assert.equal(joined.body.items?.[0]?.joined, true)
     // 另一个副本看到同一个全局槽位已满。
     const second = await hook(b.base, two.source.id, two.token, nightingalePayload({ hash: 'cross-b' }))
     assert.equal(second.body.accepted, false)

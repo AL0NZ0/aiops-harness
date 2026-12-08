@@ -39,7 +39,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: aiops
-          image: aiops-harness:v0.4.12
+          image: aiops-harness:v0.4.19
           imagePullPolicy: IfNotPresent
           envFrom:
             - secretRef:

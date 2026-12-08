@@ -426,6 +426,16 @@
         <button type="button" class="primary" id="model-new">新增 Provider</button>
         <button type="button" class="ghost" id="model-reload">刷新</button>
       </div>
+      <section class="card redaction-card" id="model-redaction-card">
+        <div class="redaction-head">
+          <div class="panel-title">
+            <strong>入模前脱敏 <span id="model-redaction-state" class="pill succeeded">已开启</span></strong>
+            <p class="meta">发送给模型 provider 前，把密码、token、私钥、Authorization 和 DSN 凭据替换成 <code class="mono">[[REDACTED:KIND#n]]</code> 占位符。任务事件、审计和工具原始结果保持不变。</p>
+          </div>
+          <button type="button" class="ghost" id="model-redaction-toggle" hidden>关闭脱敏</button>
+        </div>
+        <p class="notice warn" id="model-redaction-warning" hidden>脱敏已关闭：工具输出和用户输入里的明文凭据会直接发送给模型 provider。排查时如果关键证据可能被脱敏，可在任务详情查看脱敏计数。</p>
+      </section>
       <div class="table-wrap">
         <table class="table">
           <thead>
@@ -638,7 +648,7 @@
           <tbody id="alert-source-table"></tbody>
         </table>
       </div>
-      <p class="hint">告警任务只调用只读工具，不会产生变更审批。同一指纹（规则 + 标签）在冷却窗口内只排查一次；恢复通知和低于阈值的告警直接忽略。Token 只保存 SHA-256，明文仅在创建或轮换时显示一次。</p>
+      <p class="hint">告警任务只调用只读工具，不会产生变更审批。同一指纹（规则 + 标签）在冷却窗口内只排查一次；同一拓扑的其他告警在聚合窗口内加入当前事件，任务结束后新告警重新建事件。恢复通知和低于阈值的告警直接忽略。Token 只保存 SHA-256，明文仅在创建或轮换时显示一次。</p>
       <form id="alert-source-form" class="composer" hidden>
         <input type="hidden" name="editingId" />
         <div class="composer-row">
@@ -677,6 +687,17 @@
             <select name="skill" id="alert-skill"></select>
           </label>
         </div>
+        <div class="composer-row">
+          <label class="skill-field">
+            事件聚合窗口（分钟）
+            <input name="aggregationMinutes" type="number" min="0" max="60" step="1" value="5" />
+          </label>
+          <label class="skill-field">
+            单事件最多告警数
+            <input name="aggregationMaxAlerts" type="number" min="1" max="200" step="1" value="20" />
+          </label>
+        </div>
+        <p class="hint">同一拓扑（节点 / namespace + workload / service）的告警在窗口内聚合到一个事件，共用一条只读排查任务；没有拓扑标签的告警不聚合。窗口填 0 关闭聚合。</p>
         <div class="composer-row">
           <label class="title-field">
             模型 Provider

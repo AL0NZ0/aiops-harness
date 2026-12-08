@@ -20,6 +20,7 @@ import { createKnowledgeTools } from './knowledge-tools.ts'
 import { FileJsonDocBackend, LegacyImportBackend, type JsonDocBackend } from './json-doc.ts'
 import { LeaderElector } from './leader.ts'
 import { log } from './log.ts'
+import { setModelRedactionEnabled } from './metrics.ts'
 import { OpenAiCompatibleModel, type ChatModel } from './model.ts'
 import { ModelProviderStore, ModelRegistry } from './model-providers.ts'
 import { approvalDeepLink, NotificationStore, Notifier, type NotificationEvent } from './notifications.ts'
@@ -164,6 +165,7 @@ export async function compose(
   )
   // 启动时加载一次，校验并迁移旧明文 apiKey；解析失败直接启动失败，不清空文件。
   await modelProviders.list()
+  setModelRedactionEnabled((await modelProviders.getRedaction()) !== 'off')
   const agent = buildAgentModel(config.model)
   // 模型 provider 模式下 buildAgentModel 提前返回空对象，步骤和输出上限要靠环境变量兜底，
   // 否则 Platform 会退回硬编码的 8 步。
@@ -284,6 +286,7 @@ export async function compose(
       : {}),
     ...(Number.isFinite(taskDrainMs) ? { taskDrainMs } : {}),
     ...(process.env.AIOPS_MODEL_DISABLE === '1' ? {} : { modelResolver: models }),
+    redactionMode: () => models.redaction(),
     ...(agentLimits.maxSteps !== undefined ? { agentMaxSteps: agentLimits.maxSteps } : {}),
     ...(agentLimits.toolOutputChars !== undefined ? { agentToolOutputChars: agentLimits.toolOutputChars } : {}),
     notify,

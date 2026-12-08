@@ -79,6 +79,27 @@ test('模型 provider：apiKey 加密落盘，列表不回显，默认项唯一'
   }
 })
 
+test('入模脱敏开关：默认 standard，落盘后重启保持，非法值拒绝', async () => {
+  const { dir, cleanup } = await tempDir()
+  try {
+    const file = path.join(dir, 'model-providers.json')
+    const store = new ModelProviderStore(file, SecretBox.fromKey(KEY))
+    assert.equal(await store.getRedaction(), 'standard')
+    assert.equal(await store.setRedaction('off'), 'off')
+    const raw = JSON.parse(await readFile(file, 'utf8')) as { redaction?: string }
+    assert.equal(raw.redaction, 'off')
+    await assert.rejects(() => store.setRedaction('strict'), /只能是 standard 或 off/)
+
+    const reloaded = new ModelProviderStore(file, SecretBox.fromKey(KEY))
+    assert.equal(await reloaded.getRedaction(), 'off')
+    assert.equal(await new ModelRegistry(reloaded).redaction(), 'off')
+    await reloaded.setRedaction('standard')
+    assert.equal(await reloaded.getRedaction(), 'standard')
+  } finally {
+    await cleanup()
+  }
+})
+
 test('模型 provider：apiKeyEnv 与 apiKey 互斥，环境变量缺失时明确报错', async () => {
   const { dir, cleanup } = await tempDir()
   try {

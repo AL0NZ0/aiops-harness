@@ -18,6 +18,7 @@ const EVENTS = {
   'model.retry': '模型重试',
   'tool.called': '调用工具',
   'tool.result': '工具返回',
+  'tool.redaction': '入模脱敏',
   'approval.required': '等待审批',
   'approval.decided': '审批决定',
   'task.completed': '任务完成',
@@ -25,6 +26,8 @@ const EVENTS = {
   'task.cancelled': '任务取消',
   'task.retried': '任务重试',
   'alert.notify': '告警结果通知',
+  'alert.incident': '告警事件',
+  'alert.incident.joined': '事件新增告警',
 }
 
 const DECISIONS = {
@@ -82,6 +85,7 @@ const SECURITY_EVENTS = {
   'config.knowledge_deleted': '删除知识文档',
   'config.model_provider_saved': '保存模型 Provider',
   'config.model_provider_deleted': '删除模型 Provider',
+  'config.model_redaction_changed': '切换入模脱敏',
   'config.notification_settings_saved': '保存通知设置',
   'config.notification_webhook_created': '新增通知 Webhook',
   'config.notification_webhook_updated': '修改通知 Webhook',
@@ -224,6 +228,7 @@ const state = {
   mcpEditorOpen: false,
   modelProviders: [],
   modelProvidersLoaded: false,
+  modelRedaction: 'standard',
   modelEditing: '',
   modelFormOpen: false,
   modelNotice: '',
@@ -951,7 +956,7 @@ function renderTasks() {
   const html = state.tasks.length ? state.tasks.map((task) => `
     <button type="button" class="item ${task.id === state.selectedId ? 'active' : ''}" data-task="${esc(task.id)}">
       <strong>${esc(task.title)}</strong>
-      <div class="meta">${originPill(task.origin)}<span class="pill ${esc(task.status)}">${STATUS[task.status] || esc(task.status)}</span> ${esc(task.skill)} · ${esc(actorName(task.ownerId))}</div>
+      <div class="meta">${originPill(task.origin)}${task.incidentId ? '<span class="pill incident">事件</span> ' : ''}<span class="pill ${esc(task.status)}">${STATUS[task.status] || esc(task.status)}</span> ${esc(task.skill)} · ${esc(actorName(task.ownerId))}</div>
     </button>
   `).join('') : `<p class="empty">${filtered ? '没有符合筛选条件的任务。' : '还没有任务。上面写一句排查说明即可。'}</p>`
   const key = state.tasks.map((task) => `${task.id}:${task.status}:${task.id === state.selectedId}`).join('|') || (filtered ? 'filtered' : 'empty')
@@ -966,25 +971,59 @@ function briefArgs(args) {
     .join(' ')
 }
 
+const REDACTION_KINDS = {
+  private_key: '私钥',
+  authorization: 'Authorization',
+  secret_value: '密码/密钥',
+  dsn: 'DSN 凭据',
+  token: 'Token',
+}
+
+function redactionSummary(counts) {
+  return Object.entries(counts || {})
+    .filter(([, count]) => Number(count) > 0)
+    .map(([kind, count]) => `${REDACTION_KINDS[kind] || kind} ${count}`)
+    .join('、')
+}
+
+function taskRedactionCounts(events) {
+  const total = {}
+  for (const event of events || []) {
+    const counts = event.type === 'tool.redaction' || event.type === 'model.step' ? event.data?.redactions : undefined
+    for (const [kind, count] of Object.entries(counts || {})) {
+      total[kind] = (total[kind] || 0) + Number(count)
+    }
+  }
+  return total
+}
+
 function eventLine(event) {
   const data = event.data || {}
   if (event.type === 'tool.called') return `${data.tool || ''}${data.args ? ` · ${briefArgs(data.args)}` : ''}`
   if (event.type === 'tool.result') return data.error ? `${data.tool || ''} 失败：${data.error}` : `${data.tool || ''} 已返回`
+  if (event.type === 'tool.redaction') return `${data.tool || ''} 结果入模前替换 ${redactionSummary(data.redactions) || '敏感值'}`
   if (event.type === 'approval.required') return `${data.tool || ''} 需要审批`
   if (event.type === 'approval.decided') return `${actorName(data.decidedBy)} ${STATUS[data.status] || data.status || ''}`.trim()
   if (event.type === 'skill.selected') return data.skill || ''
   if (event.type === 'task.started') {
     const model = [data.provider, data.model].filter(Boolean).join(' / ')
-    return model ? `模型 ${model}` : data.mode === 'playbook' ? '固定 playbook' : ''
+    const base = model ? `模型 ${model}` : data.mode === 'playbook' ? '固定 playbook' : ''
+    return data.redaction === 'off' ? `${base}${base ? ' · ' : ''}入模脱敏已关闭` : base
   }
   if (event.type === 'model.step') {
     const tools = Array.isArray(data.tools) ? data.tools.join(', ') : ''
     const tokens = data.totalTokens ? ` · ${data.totalTokens} tokens` : ''
     const cost = data.cost !== undefined ? ` · ${data.cost} ${data.currency || ''}`.trimEnd() : ''
-    return `第 ${data.step || '?'} 轮${tools ? ` · ${tools}` : ''}${tokens}${cost}`
+    const redactions = redactionSummary(data.redactions)
+    return `第 ${data.step || '?'} 轮${tools ? ` · ${tools}` : ''}${tokens}${cost}${redactions ? ` · 脱敏 ${redactions}` : ''}`
   }
   if (event.type === 'model.retry') {
     return `第 ${data.attempt || '?'} 次重试，${data.delayMs || 0}ms 后：${data.message || ''}`
+  }
+  if (event.type === 'alert.incident' || event.type === 'alert.incident.joined') {
+    const group = data.group?.label || data.group?.kind || ''
+    const count = data.count ? ` · 事件累计 ${data.count} 条` : ''
+    return `${group || '未分组'}${count}`
   }
   if (event.type === 'alert.notify') {
     if (data.error) return `发送失败：${data.error}`
@@ -1024,8 +1063,14 @@ function eventDetail(event) {
   if (event.type === 'tool.called' && data.args) parts.push(detailsBlock('调用参数', JSON.stringify(data.args, null, 2)))
   if (event.type === 'tool.result' && data.result !== undefined) parts.push(detailsBlock('工具返回', JSON.stringify(data.result, null, 2)))
   if (event.type === 'tool.result' && data.error) parts.push(`<pre class="event bad">${esc(data.error)}</pre>`)
+  if (event.type === 'tool.redaction' && data.redactions) {
+    parts.push(detailsBlock('脱敏计数', JSON.stringify(data.redactions, null, 2)))
+  }
   if (event.type === 'alert.notify' && data.webhooks !== undefined) {
     parts.push(detailsBlock('投递结果', JSON.stringify(data.webhooks, null, 2)))
+  }
+  if ((event.type === 'alert.incident' || event.type === 'alert.incident.joined') && data.alerts !== undefined) {
+    parts.push(detailsBlock('告警成员', JSON.stringify(data.alerts, null, 2)))
   }
   if (event.type === 'approval.required' && data.approvalId) parts.push(approvalInline(String(data.approvalId)))
   return parts.join('')
@@ -1069,6 +1114,11 @@ function renderDetail() {
       </div>
     </div>
   `).join('') : '<p class="muted">还没有工具调用。</p>'
+  const redactions = taskRedactionCounts(state.events)
+  const redactionTotalCount = Object.values(redactions).reduce((sum, count) => sum + count, 0)
+  const redactionHint = task.error && redactionTotalCount > 0
+    ? `<p class="notice warn">本次任务在发送给模型前替换了 ${redactionTotalCount} 处敏感值（${esc(redactionSummary(redactions))}）。如果失败原因与关键证据缺失有关，可由 admin 在「模型」页临时关闭入模脱敏后重试；原始工具结果和审计不受影响。</p>`
+    : ''
   const actions = [
     canFinish(person, task) ? `<button type="button" class="ghost" data-finish="${esc(task.id)}">标记完成</button>` : '',
     canRetry(person, task) ? `<button type="button" class="primary" data-retry="${esc(task.id)}">重试任务</button>` : '',
@@ -1076,15 +1126,16 @@ function renderDetail() {
   ].filter(Boolean).join('')
   const html = `
     <div class="detail-head">
-      <div class="meta">${originPill(task.origin)}<span class="pill ${esc(task.status)}">${STATUS[task.status] || esc(task.status)}</span> ${esc(task.skill)} · ${esc(actorName(task.ownerId))} · ${esc(when(task.createdAt))}</div>
+      <div class="meta">${originPill(task.origin)}${task.incidentId ? '<span class="pill incident">事件</span> ' : ''}<span class="pill ${esc(task.status)}">${STATUS[task.status] || esc(task.status)}</span> ${esc(task.skill)} · ${esc(actorName(task.ownerId))} · ${esc(when(task.createdAt))}</div>
       ${actions ? `<div class="detail-actions">${actions}</div>` : ''}
     </div>
     <h2>${esc(task.title)}</h2>
     <p class="prompt">${esc(task.prompt)}</p>
-    <p class="meta">任务号 ${esc(task.id)}${task.updatedAt ? ` · 更新 ${esc(when(task.updatedAt))}` : ''}${task.usage ? ` · ${task.usage.calls} 次模型调用 · ${task.usage.promptTokens} 输入 / ${task.usage.completionTokens} 输出 tokens${task.usage.cost !== undefined ? ` · 约 ${task.usage.cost} ${task.usage.currency || ''}`.trimEnd() : ''}` : ''}</p>
+    <p class="meta">任务号 ${esc(task.id)}${task.incidentId ? ` · 事件 ${esc(task.incidentId)}` : ''}${task.updatedAt ? ` · 更新 ${esc(when(task.updatedAt))}` : ''}${task.usage ? ` · ${task.usage.calls} 次模型调用 · ${task.usage.promptTokens} 输入 / ${task.usage.completionTokens} 输出 tokens${task.usage.cost !== undefined ? ` · 约 ${task.usage.cost} ${task.usage.currency || ''}`.trimEnd() : ''}` : ''}</p>
     ${streamPanel}
     ${task.result ? `<div class="result markdown">${renderMarkdown(task.result)}</div>` : ''}
     ${task.error ? `<p class="error">${esc(task.error)}</p>` : ''}
+    ${redactionHint}
     <h2>过程</h2>
     <ul class="timeline">${timeline}</ul>
     ${state.eventTotal > state.events.length ? `<p class="muted">仅显示最近 ${state.events.length} 条过程，共 ${state.eventTotal} 条。</p>` : ''}
@@ -1464,6 +1515,19 @@ function renderModel() {
   if (form) form.hidden = !writable || !state.modelFormOpen
   const clearRow = $('#model-clear-key-row')
   if (clearRow) clearRow.hidden = !state.modelEditing
+  const redactionState = $('#model-redaction-state')
+  const redactionToggle = $('#model-redaction-toggle')
+  const redactionWarning = $('#model-redaction-warning')
+  if (redactionState) {
+    const off = state.modelRedaction === 'off'
+    redactionState.textContent = off ? '已关闭' : '已开启'
+    redactionState.className = `pill ${off ? 'pending' : 'succeeded'}`
+    if (redactionToggle) {
+      redactionToggle.hidden = !writable
+      redactionToggle.textContent = off ? '开启脱敏' : '关闭脱敏'
+    }
+    if (redactionWarning) redactionWarning.hidden = !off
+  }
 }
 
 function openModelEditor(provider) {
@@ -1536,9 +1600,12 @@ function renderTaskModelOptions() {
 async function loadModelProviders(force = false) {
   if (state.modelProvidersLoaded && !force) return
   try {
-    state.modelProviders = (await api('GET', '/api/model-providers')).providers || []
+    const result = await api('GET', '/api/model-providers')
+    state.modelProviders = result.providers || []
+    state.modelRedaction = result.redaction === 'off' ? 'off' : 'standard'
   } catch {
     state.modelProviders = []
+    state.modelRedaction = 'standard'
   }
   state.modelProvidersLoaded = true
   renderTaskModelOptions()
@@ -1698,7 +1765,7 @@ function renderAlertSources() {
         <td>${esc(source.name)}<div class="meta mono">${esc(source.id)}</div></td>
         <td>${esc(ALERT_FORMATS[source.format] || source.format)}</td>
         <td>${esc(actorName(source.actorId))}<div class="meta">${esc(source.skill || '自动选择')} · ${esc(model)}</div></td>
-        <td>${esc(alertSeverityLabel(source.maxSeverity))}</td>
+        <td>${esc(alertSeverityLabel(source.maxSeverity))}<div class="meta">${source.aggregationWindowMs > 0 ? `聚合 ${Math.round(source.aggregationWindowMs / 60000)} 分钟 · 最多 ${source.aggregationMaxAlerts} 条` : '未聚合'}</div></td>
         <td class="muted">${esc(webhookNames.length ? webhookNames.join('、') : '仅平台内查看')}</td>
         <td>${source.enabled ? '<span class="pill read">启用</span>' : '<span class="pill muted">停用</span>'}</td>
         <td class="actions">${actions}</td>
@@ -1733,6 +1800,10 @@ function openAlertSourceEditor(source) {
   form.elements.namedItem('format').value = source?.format || 'nightingale'
   form.elements.namedItem('maxSeverity').value = String(source?.maxSeverity ?? 2)
   form.elements.namedItem('cooldownMinutes').value = String(Math.round((source?.cooldownMs ?? 600000) / 60000))
+  form.elements.namedItem('aggregationMinutes').value = String(
+    Math.round((source?.aggregationWindowMs ?? 300000) / 60000),
+  )
+  form.elements.namedItem('aggregationMaxAlerts').value = String(source?.aggregationMaxAlerts ?? 20)
   form.elements.namedItem('enabled').checked = source?.enabled ?? true
   const actorSelect = form.elements.namedItem('actorId')
   actorSelect.innerHTML = alertActorOptions(source?.actorId)
@@ -4408,6 +4479,23 @@ $('#model-reload').addEventListener('click', async () => {
   }
 })
 
+$('#model-redaction-toggle').addEventListener('click', async () => {
+  const next = state.modelRedaction === 'off' ? 'standard' : 'off'
+  if (next === 'off' && !window.confirm('关闭后，工具输出和用户输入里的密码、token、私钥等明文会直接发送给模型 provider。确认关闭？')) return
+  try {
+    const result = await api('PUT', '/api/model-redaction', { redaction: next })
+    state.modelRedaction = result.redaction === 'off' ? 'off' : 'standard'
+    state.modelNotice = next === 'off'
+      ? '入模前脱敏已关闭，新任务将直接发送原文。'
+      : '入模前脱敏已开启，新任务发送前会替换敏感值。'
+    state.modelNoticeTone = 'ok'
+  } catch (error) {
+    state.modelNotice = `切换脱敏失败：${error.message}`
+    state.modelNoticeTone = 'error'
+  }
+  renderModel()
+})
+
 $('#task-provider').addEventListener('change', renderTaskModelOptions)
 
 $('#model-save').addEventListener('click', async () => {
@@ -4700,6 +4788,8 @@ $('#alert-source-save').addEventListener('click', async () => {
   const name = form.elements.namedItem('name').value.trim()
   const actorId = form.elements.namedItem('actorId').value
   const cooldownMinutes = Number(form.elements.namedItem('cooldownMinutes').value)
+  const aggregationMinutes = Number(form.elements.namedItem('aggregationMinutes').value)
+  const aggregationMaxAlerts = Number(form.elements.namedItem('aggregationMaxAlerts').value)
   if (!name) {
     state.alertSourceNotice = '名称必填。'
     state.alertSourceNoticeTone = 'error'
@@ -4718,6 +4808,18 @@ $('#alert-source-save').addEventListener('click', async () => {
     renderAlertSources()
     return
   }
+  if (!Number.isInteger(aggregationMinutes) || aggregationMinutes < 0 || aggregationMinutes > 60) {
+    state.alertSourceNotice = '事件聚合窗口必须是 0-60 的整数分钟，0 表示关闭聚合。'
+    state.alertSourceNoticeTone = 'error'
+    renderAlertSources()
+    return
+  }
+  if (!Number.isInteger(aggregationMaxAlerts) || aggregationMaxAlerts < 1 || aggregationMaxAlerts > 200) {
+    state.alertSourceNotice = '单事件最多告警数必须是 1-200 的整数。'
+    state.alertSourceNoticeTone = 'error'
+    renderAlertSources()
+    return
+  }
   const provider = form.elements.namedItem('provider').value
   const model = form.elements.namedItem('model').value
   const payload = {
@@ -4726,6 +4828,8 @@ $('#alert-source-save').addEventListener('click', async () => {
     actorId,
     maxSeverity: Number(form.elements.namedItem('maxSeverity').value),
     cooldownMs: cooldownMinutes * 60000,
+    aggregationWindowMs: aggregationMinutes * 60000,
+    aggregationMaxAlerts,
     enabled: form.elements.namedItem('enabled').checked,
     skill: form.elements.namedItem('skill').value,
     skills: [...form.querySelectorAll('[data-alert-skill]:checked')].map((input) => input.dataset.alertSkill),

@@ -10,6 +10,13 @@ import { VERSION } from './version.ts'
  */
 const counters = new Map<string, { name: string; labels: Record<string, string>; value: number }>()
 
+/** 全局入模前脱敏开关（1 开启，0 关闭）；由配置加载和任务解析时刷新。 */
+let modelRedactionEnabled = 1
+
+export function setModelRedactionEnabled(enabled: boolean): void {
+  modelRedactionEnabled = enabled ? 1 : 0
+}
+
 export function incCounter(name: string, labels: Record<string, string> = {}, by = 1): void {
   const key = `${name}|${Object.entries(labels).sort().map(([k, v]) => `${k}=${v}`).join(',')}`
   const found = counters.get(key)
@@ -135,6 +142,12 @@ export async function renderMetrics(
       type: 'gauge',
       name: 'aiops_build_info',
       samples: [{ labels: { version: VERSION }, value: 1 }],
+    },
+    {
+      help: '入模前脱敏是否开启（1 开启，0 关闭）',
+      type: 'gauge',
+      name: 'aiops_model_redaction_enabled',
+      samples: [{ value: modelRedactionEnabled }],
     },
     taskLines(snapshot),
     {

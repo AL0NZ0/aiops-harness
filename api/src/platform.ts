@@ -9,6 +9,12 @@ import type {
 } from '../../extensions/knowledge/src/types.ts'
 import { AlertCoordinator } from './alert-coordination.ts'
 import {
+  groupAlertIncidents,
+  incidentMember,
+  primaryAlert,
+  type AlertIncidentGroup,
+} from './alert-incidents.ts'
+import {
   alertSourceView,
   parseAlertPayload,
   type AlertSource,
@@ -33,8 +39,16 @@ import { describeResult } from './findings.ts'
 import { ApprovalGate } from './gate.ts'
 import { nid, redact } from './ids.ts'
 import { log } from './log.ts'
-import { incCounter } from './metrics.ts'
+import { incCounter, setModelRedactionEnabled } from './metrics.ts'
 import type { ChatMessage, ChatModel, ChatTool, ChatToolCall } from './model.ts'
+import {
+  ModelRedactor,
+  REDACTION_PROMPT_HINT,
+  mergeRedactionCounts,
+  redactionTotal,
+  type RedactionCounts,
+  type RedactionMode,
+} from './model-redaction.ts'
 import type { DeliveredNotification, NotificationEvent, NotificationType } from './notifications.ts'
 import type { RedisCoordinator } from './redis.ts'
 import { MAX_KNOWN_HOSTS_BYTES, matchAsset, parseKnownHosts } from './known-hosts.ts'
@@ -251,7 +265,7 @@ function formatOutcomeForModel(outcome: ToolOutcome, limit: number): string {
   return hint ? `${formatted} ${hint}` : formatted
 }
 
-function agentSystemPrompt(skill: Skill): string {
+function agentSystemPrompt(skill: Skill, redactionMode: RedactionMode): string {
   return [
     '你是 AIOps Harness 平台的临时运维任务执行器。',
     '通过提供的工具查证事实并给出可执行的结论；不要编造资源名、IP、指标或事件。',
@@ -259,11 +273,18 @@ function agentSystemPrompt(skill: Skill): string {
     '查询优先用专用只读工具（如 k8s_get、k8s_describe、k8s_logs、k8s_events、vm 查询、es 检索）；不要为了过滤或格式化结果改用 kubectl、helm 等通用工具，这些是变更工具，会被要求审批。',
     '审批被拒绝或工具失败时如实说明，不要绕过审批或假装执行成功。',
     '工具名里的点号在 API 中可能显示为下划线，以实际工具清单为准。不要调用 task.*、approval.* 或 approval.resume，这些由平台管理。',
+    ...(redactionMode === 'standard' ? [REDACTION_PROMPT_HINT] : []),
     '最终用中文给出：结论、关键证据来源、建议的下一步。证据不足时直说还需要什么。',
     '',
     `当前技能：${skill.name} — ${skill.description}`,
     skill.body.trim().slice(0, 8000),
   ].join('\n')
+}
+
+function countRedactions(counts: RedactionCounts): void {
+  for (const [kind, count] of Object.entries(counts)) {
+    incCounter('aiops_model_redactions_total', { kind }, count)
+  }
 }
 
 function roundCost(value: number): number {
@@ -280,8 +301,18 @@ function alertSummary(alert: NormalizedAlert): AlertIngestResult['alert'] {
 }
 
 /** 告警转成任务 prompt：只读约束写在最前面，避免模型把告警里的文字当成变更指令。 */
-function alertPrompt(alerts: NormalizedAlert[]): string {
+function alertPrompt(
+  alerts: NormalizedAlert[],
+  incident?: { group: AlertIncidentGroup; total: number },
+): string {
   const lines = ['【自动告警排查】这是监控告警触发的只读排查任务，不要执行任何变更、不要调用变更工具。']
+  if (incident) {
+    lines.push(
+      `本次为事件聚合任务，分组：${incident.group.label}（${incident.group.kind}）。`,
+      `同一事件当前累计 ${incident.total} 条告警，下面是本次新增/首批 ${alerts.length} 条：`,
+      '请把这些告警作为一个整体排查，判断是否存在共同根因；平台不预设哪条是根因、哪条是症状。',
+    )
+  }
   lines.push(`共 ${alerts.length} 条告警：`)
   for (const alert of alerts.slice(0, 10)) {
     lines.push('', `规则：${alert.name}`, `级别：P${alert.severity}`, `状态：${alert.status}`)
@@ -449,6 +480,11 @@ export interface PlatformOptions {
   model?: ChatModel
   /** 多 provider 解析器；优先于 model。没有可用 provider 时返回 undefined，退回 playbook。 */
   modelResolver?: ModelResolver
+  /**
+   * 入模前脱敏模式，每次任务开始时读取；读取失败按 standard 处理。
+   * 默认 standard；off 时模型请求直接带原文。
+   */
+  redactionMode?: () => Promise<RedactionMode>
   /** 模型循环最多调用几轮，默认 8，范围 1-50。 */
   agentMaxSteps?: number
   /** 回填给模型的单个工具结果上限，避免上下文爆炸；默认 12000 字符。 */
@@ -499,7 +535,23 @@ export interface AlertIngestResult {
   accepted: boolean
   reason?: 'resolved' | 'below_threshold' | 'duplicate' | 'capacity'
   taskId?: string
+  /** 聚合到已有事件时返回原任务的事件号；单条任务没有。 */
+  incidentId?: string
   alert?: { fingerprint: string; name: string; severity: number; status: string }
+  /** 一个 webhook 可能拆成多个事件/任务；顶部字段是第一项，完整结果在这里。 */
+  items?: AlertIngestItem[]
+}
+
+export interface AlertIngestItem {
+  accepted: boolean
+  reason?: 'duplicate' | 'capacity' | 'busy'
+  taskId?: string
+  incidentId?: string
+  /** 加入已有事件时为 true；新建事件或退化成单条任务时为 false。 */
+  joined?: boolean
+  group?: { kind: string; label: string }
+  /** 本次请求涉及的告警数；加入已有事件时只算新加入的。 */
+  alerts: number
 }
 
 export interface MetricsSnapshot {
@@ -781,6 +833,7 @@ export class Platform {
     input: CreateTaskInput,
     origin: 'web' | 'alert',
     alertSourceId?: string,
+    incidentId?: string,
   ): Promise<Task> {
     const actor = this.requireActor(actorId)
     if (!isOperator(actor)) {
@@ -807,6 +860,7 @@ export class Platform {
       status: 'queued',
       origin,
       ...(alertSourceId ? { alertSourceId } : {}),
+      ...(incidentId ? { incidentId } : {}),
       ...(this.options.instanceId ? { runnerId: this.options.instanceId } : {}),
       // 队列模式重启后 worker 只从库里读任务，模型选择必须一起落库。
       ...(this.queueMode && selection.provider ? { provider: selection.provider } : {}),
@@ -1083,13 +1137,14 @@ export class Platform {
     return this.ingestAlertSource(source, payload ?? sampleAlert(source), {
       skipDedupe: true,
       allowDisabled: true,
+      skipAggregation: true,
     })
   }
 
   private async ingestAlertSource(
     source: AlertSource,
     payload: unknown,
-    options: { skipDedupe?: boolean; allowDisabled?: boolean },
+    options: { skipDedupe?: boolean; allowDisabled?: boolean; skipAggregation?: boolean },
   ): Promise<AlertIngestResult> {
     if (!source.enabled && !options.allowDisabled) {
       throw new PlatformError('告警接入已停用', 403, 'forbidden')
@@ -1108,40 +1163,218 @@ export class Platform {
     if (!actor || !isOperator(actor)) {
       throw new PlatformError('告警接入的归属账号不可用，请管理员重新选择', 409, 'conflict')
     }
-    const key = `${source.id}|${actionable.map((alert) => alert.fingerprint).sort().join(',')}`
-    if (!options.skipDedupe && (await this.alertCoordination.isDuplicate(key, source.cooldownMs))) {
+
+    // 去重按 fingerprint 逐条判断：一个批量 webhook 里混有旧告警时，新告警仍要处理。
+    const fresh: NormalizedAlert[] = []
+    const freshKeys = new Map<string, string>()
+    for (const alert of actionable) {
+      const key = `${source.id}|${alert.fingerprint}`
+      if (!options.skipDedupe && (await this.alertCoordination.isDuplicate(key, source.cooldownMs))) continue
+      fresh.push(alert)
+      freshKeys.set(alert.fingerprint, key)
+    }
+    if (fresh.length === 0) {
       return { accepted: false, reason: 'duplicate', alert: alertSummary(actionable[0]) }
     }
+
+    const aggregate = !options.skipAggregation && source.aggregationWindowMs > 0
+    const buckets = aggregate
+      ? groupAlertIncidents(fresh)
+      : [{ alerts: fresh }]
     const capacity = clampInteger(this.options.alertMaxConcurrency ?? 3, 1, 50)
-    const reservation = await this.alertCoordination.reserve(capacity)
-    if (!reservation) {
-      // 容量拒绝不应占用冷却，否则额度释放后同一条告警会被误当成重复。
-      await this.alertCoordination.forget(key)
-      return { accepted: false, reason: 'capacity', alert: alertSummary(actionable[0]) }
+    const items: AlertIngestItem[] = []
+
+    for (const bucket of buckets) {
+      const keys = bucket.alerts.map((alert) => freshKeys.get(alert.fingerprint)).filter((key): key is string => Boolean(key))
+      const forget = async () => {
+        for (const key of keys) await this.alertCoordination.forget(key)
+      }
+      const claimIncident = async () => {
+        try {
+          return await this.alertCoordination.claimIncident({
+            sourceId: source.id,
+            group: bucket.group!,
+            members: bucket.alerts.map(incidentMember),
+            windowMs: source.aggregationWindowMs,
+            maxMembers: source.aggregationMaxAlerts,
+          })
+        } catch (error) {
+          // 抢事件失败（如 Redis 强依赖不可用）不能留下冷却键，否则恢复后重试会被判重复。
+          await forget()
+          throw error
+        }
+      }
+
+      let incident: { group: AlertIncidentGroup; incidentId: string; total: number; joined?: number } | undefined
+      if (bucket.group) {
+        let claim = await claimIncident()
+        if (claim.kind === 'joined') {
+          const taskId = claim.state.taskId
+          const existing = taskId ? await this.store.getTask(taskId) : undefined
+          if (existing && !TERMINAL.has(existing.status)) {
+            await this.joinAlertIncident(existing, bucket.group, claim.state.incidentId, claim.state.count, bucket.alerts)
+            items.push({
+              accepted: true,
+              taskId: existing.id,
+              incidentId: claim.state.incidentId,
+              joined: true,
+              group: { kind: bucket.group.kind, label: bucket.group.label },
+              alerts: claim.added,
+            })
+            continue
+          }
+          // 任务刚好结束或丢失：关闭旧事件，重新抢创建权，不能把告警追加到已完成任务。
+          await this.alertCoordination.closeIncident(claim.state.incidentId)
+          claim = await claimIncident()
+        }
+        if (claim.kind === 'created') {
+          incident = {
+            group: bucket.group,
+            incidentId: claim.state.incidentId,
+            total: Math.max(claim.state.count, bucket.alerts.length),
+          }
+        } else if (claim.kind === 'busy') {
+          // 创建者一直没提交：不丢告警，退化成独立任务；冷却保留，避免风暴期间重复建任务。
+          incident = undefined
+        }
+        // created 的占位在任务落库后 commit；失败走 abort。
+        if (claim.kind === 'created') {
+          const created = incident!
+          const reservation = await this.alertCoordination.reserve(capacity)
+          if (!reservation) {
+            await this.alertCoordination.abortIncident(claim)
+            await forget()
+            items.push({
+              accepted: false,
+              reason: 'capacity',
+              group: { kind: bucket.group.kind, label: bucket.group.label },
+              alerts: bucket.alerts.length,
+            })
+            continue
+          }
+          try {
+            const task = await this.enqueueAlertTask(actor.id, source, bucket.alerts, created)
+            await this.alertCoordination.commit(reservation, task.id)
+            await this.alertCoordination.commitIncident(claim, task.id)
+            items.push({
+              accepted: true,
+              taskId: task.id,
+              incidentId: created.incidentId,
+              joined: false,
+              group: { kind: bucket.group.kind, label: bucket.group.label },
+              alerts: bucket.alerts.length,
+            })
+          } catch (error) {
+            await this.alertCoordination.release(reservation)
+            await this.alertCoordination.abortIncident(claim)
+            await forget()
+            throw error
+          }
+          continue
+        }
+      }
+
+      const reservation = await this.alertCoordination.reserve(capacity)
+      if (!reservation) {
+        // 容量拒绝不应占用冷却，否则额度释放后同一条告警会被误当成重复。
+        await forget()
+        items.push({
+          accepted: false,
+          reason: 'capacity',
+          ...(bucket.group ? { group: { kind: bucket.group.kind, label: bucket.group.label } } : {}),
+          alerts: bucket.alerts.length,
+        })
+        continue
+      }
+      try {
+        const task = await this.enqueueAlertTask(actor.id, source, bucket.alerts)
+        await this.alertCoordination.commit(reservation, task.id)
+        items.push({
+          accepted: true,
+          taskId: task.id,
+          joined: false,
+          ...(bucket.group ? { group: { kind: bucket.group.kind, label: bucket.group.label } } : {}),
+          alerts: bucket.alerts.length,
+        })
+      } catch (error) {
+        await this.alertCoordination.release(reservation)
+        await forget()
+        throw error
+      }
     }
-    const requested = this.alertSkill(source, actionable)
-    const prompt = alertPrompt(actionable)
-    const title = `告警排查：${actionable[0].name}`.slice(0, 80)
+
+    const accepted = items.find((item) => item.accepted) ?? items[0]
+    return {
+      accepted: items.some((item) => item.accepted),
+      ...(accepted && !accepted.accepted && accepted.reason && accepted.reason !== 'busy'
+        ? { reason: accepted.reason }
+        : {}),
+      ...(accepted?.taskId ? { taskId: accepted.taskId } : {}),
+      ...(accepted?.incidentId ? { incidentId: accepted.incidentId } : {}),
+      alert: alertSummary(fresh[0]),
+      items,
+    }
+  }
+
+  /**
+   * 已入事件的新告警写进过程时间线。模型任务一旦开始就无法中途注入消息，
+   * 这里不伪装成模型看到了；事件成员由页面和 API 展示，任务结束后新告警会重新建事件。
+   */
+  private async joinAlertIncident(
+    task: Task,
+    group: AlertIncidentGroup,
+    incidentId: string,
+    total: number,
+    alerts: NormalizedAlert[],
+  ): Promise<void> {
     try {
-      const task = await this.enqueueTask(
-        actor.id,
-        {
-          title,
-          prompt,
-          ...(requested ? { skill: requested } : {}),
-          ...(source.provider ? { provider: source.provider } : {}),
-          ...(source.model ? { model: source.model } : {}),
-        },
-        'alert',
-        source.id,
-      )
-      await this.alertCoordination.commit(reservation, task.id)
-      return { accepted: true, taskId: task.id, alert: alertSummary(actionable[0]) }
+      await this.emitEventOnly(task, 'alert.incident.joined', {
+        incidentId,
+        group: { kind: group.kind, label: group.label },
+        count: total,
+        alerts: alerts.map(alertSummary),
+      })
     } catch (error) {
-      await this.alertCoordination.release(reservation)
-      await this.alertCoordination.forget(key)
-      throw error
+      // 事件状态已经加入成功；写时间线失败不能让监控重试，否则重试会被冷却判成重复。
+      log.warn('写入告警事件成员失败', { incidentId, error })
     }
+  }
+
+  private async enqueueAlertTask(
+    actorId: string,
+    source: AlertSource,
+    alerts: NormalizedAlert[],
+    incident?: { group: AlertIncidentGroup; incidentId: string; total: number },
+  ): Promise<Task> {
+    const requested = this.alertSkill(source, alerts)
+    const prompt = alertPrompt(alerts, incident ? { group: incident.group, total: incident.total } : undefined)
+    const title = (
+      incident
+        ? `告警排查：${incident.group.label}（${incident.total} 条）`
+        : `告警排查：${alerts[0]!.name}`
+    ).slice(0, 80)
+    const task = await this.enqueueTask(
+      actorId,
+      {
+        title,
+        prompt,
+        ...(requested ? { skill: requested } : {}),
+        ...(source.provider ? { provider: source.provider } : {}),
+        ...(source.model ? { model: source.model } : {}),
+      },
+      'alert',
+      source.id,
+      incident?.incidentId,
+    )
+    if (incident) {
+      await this.emitEventOnly(task, 'alert.incident', {
+        incidentId: incident.incidentId,
+        group: { kind: incident.group.kind, label: incident.group.label },
+        count: incident.total,
+        alerts: alerts.map(alertSummary),
+      })
+    }
+    return task
   }
 
   private assertAlertActor(value: unknown): void {
@@ -1363,6 +1596,7 @@ export class Platform {
     if (cause !== 'restart') this.notifyTaskFailed(latest)
     if (latest.origin === 'alert') {
       void this.alertCoordination.release(latest.id)
+      if (latest.incidentId) void this.alertCoordination.closeIncident(latest.incidentId)
       void this.notifyAlertResult(latest)
     }
     return true
@@ -1565,6 +1799,12 @@ export class Platform {
     task.status = 'cancelled'
     await this.emit(task, 'task.cancelled', {})
     this.controllers.get(task.id)?.abort()
+    if (task.origin === 'alert') {
+      // 排队中的任务没有 controller，run() 的 finally 不会执行；这里主动收尾，
+      // 避免事件继续接收告警并追加到一条已取消的任务上。
+      void this.alertCoordination.release(task.id)
+      if (task.incidentId) void this.alertCoordination.closeIncident(task.incidentId)
+    }
     await this.voidPendingApprovals(task.id, actor.id)
     return structuredClone(task)
   }
@@ -3314,6 +3554,20 @@ export class Platform {
     return undefined
   }
 
+  /** 读取失败时按 standard 处理，不能因为配置读取异常把原文发出去。 */
+  private async resolveRedactionMode(): Promise<RedactionMode> {
+    if (!this.options.redactionMode) return 'standard'
+    try {
+      const mode = (await this.options.redactionMode()) === 'off' ? 'off' : 'standard'
+      setModelRedactionEnabled(mode !== 'off')
+      return mode
+    } catch (error) {
+      log.warn('读取入模脱敏配置失败，按 standard 处理', { error })
+      setModelRedactionEnabled(true)
+      return 'standard'
+    }
+  }
+
   private async run(
     task: Task,
     skill: Skill,
@@ -3335,15 +3589,17 @@ export class Platform {
         throw new Error('告警排查需要先配置可用的模型 provider')
       }
       const mode = resolved ? 'agent' : 'playbook'
+      const redactionMode = await this.resolveRedactionMode()
       await this.emit(task, 'task.started', {
         sessionId: task.sessionId,
         skill: skill.name,
         mode,
+        redaction: redactionMode,
         ...(resolved ? { provider: resolved.provider, model: resolved.modelName } : {}),
       })
       await this.emit(task, 'skill.selected', { skill: skill.name, description: skill.description })
       const result = resolved
-        ? await this.runAgent(task, skill, resolved, signal)
+        ? await this.runAgent(task, skill, resolved, signal, redactionMode)
         : await this.runPlaybook(task, skill, signal)
       if (halted(task, signal)) {
         // 停机中止是系统中断，不是用户取消；必须标失败，用户才知道任务没跑完。
@@ -3376,7 +3632,10 @@ export class Platform {
     } finally {
       this.controllers.delete(task.id)
       this.discardLiveDelta(task.id)
-      if (task.origin === 'alert') void this.alertCoordination.release(task.id)
+      if (task.origin === 'alert') {
+        void this.alertCoordination.release(task.id)
+        if (task.incidentId) void this.alertCoordination.closeIncident(task.incidentId)
+      }
     }
   }
 
@@ -3404,6 +3663,7 @@ export class Platform {
     skill: Skill,
     resolved: ResolvedModel,
     signal: AbortSignal,
+    redactionMode: RedactionMode,
   ): Promise<string> {
     const model = resolved.model
     const definitions: ChatTool[] = []
@@ -3425,10 +3685,13 @@ export class Platform {
     }
     const maxSteps = clampInteger(this.options.agentMaxSteps ?? 8, 1, 50)
     const outputLimit = clampInteger(this.options.agentToolOutputChars ?? 12_000, 500, 100_000)
-    const messages: ChatMessage[] = [
-      { role: 'system', content: agentSystemPrompt(skill) },
+    const redactor = new ModelRedactor(redactionMode)
+    const messages: ChatMessage[] = redactor.redactMessages([
+      { role: 'system', content: agentSystemPrompt(skill, redactionMode) },
       { role: 'user', content: task.prompt },
-    ]
+    ])
+    // 首个模型步骤的人为计数：prompt / 技能正文里的秘密在发出前已经被替换。
+    let pendingRedactions: RedactionCounts = redactor.takeCounts()
     const usage: TaskUsage = { calls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 }
     const priced = resolved.inputCostPer1M !== undefined && resolved.outputCostPer1M !== undefined
     let cost = 0
@@ -3454,7 +3717,19 @@ export class Platform {
     let lastContent = ''
     for (let step = 1; step <= maxSteps; step += 1) {
       if (halted(task, signal)) return ''
-      const completion = await model.complete({ messages, tools: definitions, signal, onDelta, onRetry })
+      // 平台侧再打一次，保证不依赖具体 ChatModel 是否支持 prepare；占位符已存在时是幂等的。
+      const outbound = redactor.redactMessages(messages)
+      pendingRedactions = mergeRedactionCounts(pendingRedactions, redactor.takeCounts())
+      const completion = await model.complete({
+        messages: outbound,
+        tools: definitions,
+        signal,
+        onDelta,
+        onRetry,
+        // 模型客户端出口兜底：以后新增调用方也绕不过脱敏。
+        prepare: (items) => redactor.redactMessages(items),
+      })
+      pendingRedactions = mergeRedactionCounts(pendingRedactions, redactor.takeCounts())
       if (halted(task, signal)) return ''
       flushDelta()
       await deltaChain
@@ -3482,9 +3757,11 @@ export class Platform {
         content: completion.content,
         ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
       })
+      if (redactionTotal(pendingRedactions) > 0) countRedactions(pendingRedactions)
       await this.emit(task, 'model.step', {
         step,
         tools: toolCalls.map((call) => byModelName.get(call.function.name)?.name ?? call.function.name),
+        ...(redactionTotal(pendingRedactions) > 0 ? { redactions: pendingRedactions } : {}),
         ...(completion.usage
           ? {
               promptTokens: completion.usage.promptTokens,
@@ -3494,6 +3771,7 @@ export class Platform {
             }
           : {}),
       })
+      pendingRedactions = {}
       if (toolCalls.length === 0) {
         if (!lastContent) throw new Error('模型没有返回结论')
         return lastContent
@@ -3518,11 +3796,13 @@ export class Platform {
         }
         const outcome = await this.executeTaskTool(task, tool.name, args, signal)
         if (halted(task, signal)) return ''
-        messages.push({
-          role: 'tool',
-          tool_call_id: call.id,
-          content: formatOutcomeForModel(outcome, outputLimit),
-        })
+        const content = redactor.redactText(formatOutcomeForModel(outcome, outputLimit))
+        const toolRedactions = redactor.takeCounts()
+        if (redactionTotal(toolRedactions) > 0) {
+          countRedactions(toolRedactions)
+          await this.emit(task, 'tool.redaction', { tool: tool.name, redactions: toolRedactions })
+        }
+        messages.push({ role: 'tool', tool_call_id: call.id, content })
       }
     }
     throw new Error(
@@ -3717,7 +3997,12 @@ export class Platform {
         title: `${ok ? '告警排查完成' : '告警排查失败'}：${name}`,
         text,
         dedupeKey: task.id,
-        detail: { taskId: task.id, skill: task.skill, source: source.name },
+        detail: {
+          taskId: task.id,
+          skill: task.skill,
+          source: source.name,
+          ...(task.incidentId ? { incidentId: task.incidentId } : {}),
+        },
         ...(publicUrl ? { link: `${publicUrl}/#/tasks/${encodeURIComponent(task.id)}` } : {}),
         at: new Date().toISOString(),
       })

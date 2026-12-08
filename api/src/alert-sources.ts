@@ -30,6 +30,10 @@ export interface AlertSource {
   maxSeverity: number
   /** 同一 fingerprint 的重复告警在该窗口内只建一个任务。 */
   cooldownMs: number
+  /** 拓扑相同、时间窗内到达的告警聚合到同一事件；0 表示关闭聚合。 */
+  aggregationWindowMs: number
+  /** 单个事件最多保留多少条告警成员；超出的仍计入告警总数，不再加入成员列表。 */
+  aggregationMaxAlerts: number
   tokenHash: string
   tokenPrefix: string
   createdAt: string
@@ -291,6 +295,20 @@ function validateSource(
   const notifyWebhookIds = arrayOfText(value.notifyWebhookIds, existing?.notifyWebhookIds ?? [])
   const maxSeverity = integerOf(value.maxSeverity, existing?.maxSeverity ?? 2, 1, 3, 'maxSeverity')
   const cooldownMs = integerOf(value.cooldownMs, existing?.cooldownMs ?? 10 * 60 * 1000, 0, 24 * HOUR, 'cooldownMs')
+  const aggregationWindowMs = integerOf(
+    value.aggregationWindowMs,
+    existing?.aggregationWindowMs ?? 5 * 60 * 1000,
+    0,
+    HOUR,
+    'aggregationWindowMs',
+  )
+  const aggregationMaxAlerts = integerOf(
+    value.aggregationMaxAlerts,
+    existing?.aggregationMaxAlerts ?? 20,
+    1,
+    200,
+    'aggregationMaxAlerts',
+  )
   const enabled = value.enabled === undefined ? (existing?.enabled ?? true) : booleanOf(value.enabled, 'enabled')
   const skill = Object.prototype.hasOwnProperty.call(value, 'skill') ? textOf(value.skill) : existing?.skill
   if (skill !== undefined && !NAME.test(skill)) {
@@ -317,6 +335,8 @@ function validateSource(
     notifyWebhookIds,
     maxSeverity,
     cooldownMs,
+    aggregationWindowMs,
+    aggregationMaxAlerts,
     tokenHash: extra?.tokenHash ?? existing!.tokenHash,
     tokenPrefix: extra?.tokenPrefix ?? existing!.tokenPrefix,
     createdAt: extra?.createdAt ?? existing!.createdAt,

@@ -30,7 +30,7 @@ spec:
       containers:
         - name: aiops
           # 推到集群能拉的仓库后替换成实际地址；用不可变 tag 或 digest，不要用 latest。
-          image: aiops-harness:v0.4.12
+          image: aiops-harness:v0.4.19
           imagePullPolicy: IfNotPresent
           envFrom:
             - secretRef:

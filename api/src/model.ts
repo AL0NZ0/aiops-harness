@@ -51,6 +51,11 @@ export interface ChatRequest {
   onDelta?: (text: string) => void
   /** 由于可重试错误即将重试时调用；调用方可用于写事件/日志。 */
   onRetry?: (info: ChatRetryInfo) => void
+  /**
+   * 请求发出前的最后一道处理（平台用它做入模前脱敏）。
+   * 每次 complete 只调用一次，重试和流式退回都复用处理后的消息。
+   */
+  prepare?: (messages: ChatMessage[]) => ChatMessage[]
 }
 
 export interface ChatModel {
@@ -102,9 +107,10 @@ export class OpenAiCompatibleModel implements ChatModel {
   }
 
   async complete(input: ChatRequest): Promise<ChatCompletion> {
+    const prepared = input.prepare ? { ...input, messages: input.prepare(input.messages) } : input
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return await this.callOnce(input)
+        return await this.callOnce(prepared)
       } catch (error) {
         if (!(error instanceof ModelError) || !error.retryable || attempt >= this.maxRetries) throw error
         if (input.signal?.aborted) throw new Error('模型请求已取消')

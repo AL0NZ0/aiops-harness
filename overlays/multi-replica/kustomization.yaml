@@ -13,4 +13,4 @@ patches:
   - path: pvc-rwx-patch.yaml
 images:
   - name: aiops-harness
-    newTag: v0.4.12
+    newTag: v0.4.19

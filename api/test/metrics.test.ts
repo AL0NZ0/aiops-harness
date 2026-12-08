@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createServer } from '../src/http.ts'
-import { incCounter, observeHttpRequest, renderMetrics, resetCounters } from '../src/metrics.ts'
+import {
+  incCounter,
+  observeHttpRequest,
+  renderMetrics,
+  resetCounters,
+  setModelRedactionEnabled,
+} from '../src/metrics.ts'
 import type { Platform } from '../src/platform.ts'
 import { MemoryStore } from '../src/store.ts'
 import type { Approval, Task } from '../src/types.ts'
@@ -43,6 +49,14 @@ test('Prometheus 文本包含任务、审批、工具、MCP、连接池、事件
   assert.match(text, /aiops_mcp_review_required\{server="k8s"\} 1/)
   assert.match(text, /aiops_notifications_total\{result="sent",type="task.failed"\} 2/)
   assert.match(text, /# TYPE aiops_up gauge/)
+  assert.match(text, /# TYPE aiops_model_redaction_enabled gauge/)
+  assert.match(text, /aiops_model_redaction_enabled 1/)
+  setModelRedactionEnabled(false)
+  try {
+    assert.match(await renderMetrics(fakePlatform(), undefined, Date.now() - 5_000), /aiops_model_redaction_enabled 0/)
+  } finally {
+    setModelRedactionEnabled(true)
+  }
   assert.match(text, /aiops_db_pool_connections\{state="active"\} 3/)
   assert.match(text, /aiops_db_pool_connections\{state="queued"\} 1/)
   assert.match(text, /aiops_db_pool_limit 50/)

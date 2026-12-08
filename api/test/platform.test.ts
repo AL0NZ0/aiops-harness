@@ -51,6 +51,7 @@ async function boot(options: {
   modelResolver?: ModelResolver
   modelProviders?: ModelProviderStore
   models?: ModelRegistry
+  redactionMode?: () => Promise<'standard' | 'off'>
   instanceId?: string
   approvalPollMs?: number
   allowAdminSelfApproval?: boolean
@@ -165,6 +166,7 @@ async function boot(options: {
     buildServerTools,
     ...(options.model ? { model: options.model } : {}),
     ...(options.modelResolver ? { modelResolver: options.modelResolver } : {}),
+    ...(options.redactionMode ? { redactionMode: options.redactionMode } : {}),
     ...(options.instanceId ? { instanceId: options.instanceId } : {}),
     ...(options.approvalPollMs !== undefined ? { approvalPollMs: options.approvalPollMs } : {}),
     ...(options.allowAdminSelfApproval !== undefined ? { allowAdminSelfApproval: options.allowAdminSelfApproval } : {}),
@@ -1240,6 +1242,82 @@ test('配置模型后平台任务走模型循环，工具结果回填给模型',
   }
 })
 
+test('入模前脱敏：prompt 和工具结果里的秘密只替换发给模型的内容，原事件保持不变', async () => {
+  const requests: ChatMessage[][] = []
+  let index = 0
+  const model: ChatModel = {
+    async complete(input) {
+      requests.push(structuredClone(input.messages))
+      index += 1
+      return index === 1
+        ? {
+            content: '',
+            toolCalls: [
+              { id: 'call_1', type: 'function', function: { name: 'demo_list_pods', arguments: '{"namespace":"shop"}' } },
+            ],
+          }
+        : { content: 'checkout-api 未就绪', toolCalls: [] }
+    },
+  }
+  const ctx = await boot({ model })
+  try {
+    ctx.world.pods[0].name = 'checkout-api password=pod-secret'
+    const created = await api(ctx.base, 'alice', 'POST', '/api/tasks', {
+      prompt: '排查 checkout-api，password=prompt-secret，Authorization: Bearer abcdefghijklmnop',
+    })
+    const task = await ctx.platform.waitUntil(created.body.task.id, (item) => item.status === 'succeeded')
+    assert.equal(requests.length, 2)
+    const first = JSON.stringify(requests[0])
+    assert.equal(first.includes('prompt-secret'), false)
+    assert.equal(first.includes('abcdefghijklmnop'), false)
+    assert.match(first, /\[\[REDACTED:SECRET#\d+\]\]/)
+    assert.match(first, /\[\[REDACTED:AUTHORIZATION#\d+\]\]/)
+
+    const second = JSON.stringify(requests[1])
+    assert.equal(second.includes('pod-secret'), false)
+    assert.match(second, /\[\[REDACTED:SECRET#\d+\]\]/)
+
+    const events = (await api(ctx.base, 'alice', 'GET', `/api/tasks/${task.id}/events`)).body.events
+    const started = events.find((event: { type: string }) => event.type === 'task.started')
+    assert.equal(started?.data.redaction, 'standard')
+    const steps = events.filter((event: { type: string }) => event.type === 'model.step')
+    assert.equal(steps[0]?.data.redactions.secret_value >= 1, true)
+    assert.equal(steps[0]?.data.redactions.authorization, 1)
+    const toolRedaction = events.find((event: { type: string }) => event.type === 'tool.redaction')
+    assert.equal(toolRedaction?.data.tool, 'demo.list_pods')
+    assert.equal(toolRedaction?.data.redactions.secret_value, 1)
+    // 原始工具结果不脱敏落库，保证事后排查仍能看到真实内容。
+    const toolResult = events.find((event: { type: string }) => event.type === 'tool.result')
+    assert.match(JSON.stringify(toolResult?.data), /pod-secret/)
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('关闭入模脱敏后模型请求保留原文，也不再产生脱敏事件', async () => {
+  const requests: ChatMessage[][] = []
+  const model: ChatModel = {
+    async complete(input) {
+      requests.push(input.messages)
+      return { content: '完成', toolCalls: [] }
+    },
+  }
+  const ctx = await boot({ model, redactionMode: async () => 'off' })
+  try {
+    const created = await api(ctx.base, 'alice', 'POST', '/api/tasks', { prompt: '排查 password=plain-secret' })
+    const task = await ctx.platform.waitUntil(created.body.task.id, (item) => item.status === 'succeeded')
+    const sent = JSON.stringify(requests[0])
+    assert.match(sent, /plain-secret/)
+    assert.equal(sent.includes('REDACTED'), false)
+    const events = (await api(ctx.base, 'alice', 'GET', `/api/tasks/${task.id}/events`)).body.events
+    assert.equal(events.find((event: { type: string }) => event.type === 'task.started')?.data.redaction, 'off')
+    assert.equal(events.some((event: { type: string }) => event.type === 'tool.redaction'), false)
+    assert.equal(events.some((event: { data?: { redactions?: unknown } }) => event.data?.redactions), false)
+  } finally {
+    await ctx.close()
+  }
+})
+
 test('模型流式输出按步骤合并成一条 model.delta，不再逐段落库', async () => {
   const model: ChatModel = {
     async complete(input) {
@@ -1509,6 +1587,18 @@ test('模型 provider 配置接口：列表可读、只有 admin 能写、key �
     const ctx = await boot({ modelProviders: store, models: new ModelRegistry(store) })
     try {
       assert.deepEqual((await api(ctx.base, 'alice', 'GET', '/api/model-providers')).body.providers, [])
+      assert.equal((await api(ctx.base, 'alice', 'GET', '/api/model-providers')).body.redaction, 'standard')
+      assert.equal((await api(ctx.base, 'alice', 'PUT', '/api/model-redaction', {
+        redaction: 'off',
+      })).status, 403)
+      assert.equal((await api(ctx.base, 'root', 'PUT', '/api/model-redaction', {
+        redaction: 'strict',
+      })).status, 400)
+      const switched = await api(ctx.base, 'root', 'PUT', '/api/model-redaction', { redaction: 'off' })
+      assert.equal(switched.status, 200)
+      assert.equal(switched.body.redaction, 'off')
+      assert.equal((await api(ctx.base, 'alice', 'GET', '/api/model-providers')).body.redaction, 'off')
+      assert.equal((await api(ctx.base, 'root', 'PUT', '/api/model-redaction', { redaction: 'standard' })).body.redaction, 'standard')
       assert.equal((await api(ctx.base, 'alice', 'POST', '/api/model-providers', {
         name: 'deepseek',
         baseUrl: 'https://api.deepseek.com/v1',

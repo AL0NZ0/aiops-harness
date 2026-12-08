@@ -2,7 +2,7 @@
 
 AIOps Harness 面向运维场景的轻量 AIOps 扩展层。它不 fork、不重写 DeepSeek Harness（DSH）或任何 Agent 引擎，也不把业务状态塞进引擎目录；DSH 负责推理、工具调用和会话，本仓库补上知识库、上游 MCP 接入、任务 API、变更审批、审计、资产/SSH 凭证和 Web 控制台。
 
-> 当前版本 `0.4.12`，默认单实例部署，支持 Docker Compose 拆分 api/worker 和 K8s 多副本（`overlays/multi-replica/`）。审批结果、登录限速、后台清理、`/mcp` 会话、持久化任务队列和七份运行配置都走 MySQL：任务由任意副本的 worker 原子领取，配置按版本号跨副本刷新，`/mcp` 会话不需要粘性，副本重启后未开始的任务和会话都能继续。后台资产探测和健康通知用 MySQL 租约选主，不会多副本重复发送。配置 Redis 后，HTTP 限流计数、会话/API key 吊销广播、运行中模型增量和告警去重/频率/并发槽也跨副本共享；Redis 故障时自动退回本机实现（强依赖模式下告警回调按 503 让监控重试），平台继续服务。0.4.9 起 worker 写执行实例心跳：进程正常停止会先排空再中止，崩溃/失联实例的运行中任务由主副本在心跳过期后回收；MySQL 瞬时故障统一 503 + `Retry-After`，Redis 支持 Sentinel 故障切换。真实生产写操作需要额外接入具备最小权限的 MCP server，并经过人工审批。
+> 当前版本 `0.4.19`，默认单实例部署，支持 Docker Compose 拆分 api/worker 和 K8s 多副本（`overlays/multi-replica/`）。审批结果、登录限速、后台清理、`/mcp` 会话、持久化任务队列和七份运行配置都走 MySQL：任务由任意副本的 worker 原子领取，配置按版本号跨副本刷新，`/mcp` 会话不需要粘性，副本重启后未开始的任务和会话都能继续。后台资产探测和健康通知用 MySQL 租约选主，不会多副本重复发送。配置 Redis 后，HTTP 限流计数、会话/API key 吊销广播、运行中模型增量和告警去重/频率/并发槽也跨副本共享；Redis 故障时自动退回本机实现（强依赖模式下告警回调按 503 让监控重试），平台继续服务。0.4.9 起 worker 写执行实例心跳：进程正常停止会先排空再中止，崩溃/失联实例的运行中任务由主副本在心跳过期后回收；MySQL 瞬时故障统一 503 + `Retry-After`，Redis 支持 Sentinel 故障切换。真实生产写操作需要额外接入具备最小权限的 MCP server，并经过人工审批。
 
 ## 核心能力
 
@@ -14,12 +14,12 @@ AIOps Harness 面向运维场景的轻量 AIOps 扩展层。它不 fork、不重
 - **上游 MCP 统一接入**：K8s、VictoriaMetrics、Elasticsearch 等外部系统都通过 Streamable HTTP MCP 接入，工具注册为 `mcp.<server>.<tool>`；支持可选 `Authorization` 等 header 和 `${ENV_NAME}` 环境变量占位，token 加密落盘、接口不回显。
 - **MCP 健康巡检**：启动后立即探测，默认每 30 秒执行 `initialize` + `tools/list`；连续失败 3 次摘除该 server 的工具，恢复后自动注册。上游工具集变化时要求人工复核风险分类。
 - **账号与审计**：`AIOPS_AUTH=local` 时提供 scrypt 密码、MySQL 用户/会话/API key、HttpOnly Cookie + CSRF、角色 `viewer/operator/approver/auditor/admin`、登录限速和安全事件；建号或签发 key 后可直接生成可转发的 DSH / WorkBuddy 客户端配置（含平台地址、YAML/JSON 和验证命令），不用手工拼 token。不启用账号时保留本机 `x-actor-id` 自报头模式。
-- **敏感数据保护**：`data/` 下的资产、凭证、MCP headers、模型 provider key、通知 webhook URL/钉钉加签密钥用 AES-256-GCM（`enc:v1:`）加密；API、页面、事件、日志和审计不返回明文。
+- **敏感数据保护**：`data/` 下的资产、凭证、MCP headers、模型 provider key、通知 webhook URL/钉钉加签密钥用 AES-256-GCM（`enc:v1:`）加密；API、页面、事件、日志和审计不返回明文。发给模型 provider 的内容默认经过入模前脱敏，高置信度的密码、token、私钥、Authorization 和 DSN 凭据替换成 `[[REDACTED:KIND#n]]` 占位符；开关在「能力 → 模型」页，仅 admin 可切换，事件和 `tool.result` 原始结果不受影响。
 - **SSH 高风险能力**：`ssh.test` / `ssh.read` / `ssh.logs` 只读直接执行，`ssh.exec` 必须审批；`ssh.read` 只跑精确白名单里的系统诊断命令（按 token 校验、不经过 shell），`ssh.logs` 只读资产上由管理员声明的 `sshReadPaths` 并校验软链真实路径。资产绑定独立凭证，密码和私钥互斥，强制 SSH host key 指纹校验，指纹只能由管理员信任；资产页「测试连接」会真实登录一次验证凭据、指纹和跳板机链路，不执行命令；支持最多 4 层跳板机（direct-tcpip）和 known_hosts 导入（默认预检、不覆盖已信任指纹）。
-- **模型调用增强**：provider 默认 SSE 流式输出，网页能看到节流后的实时增量；429/5xx/超时按指数退避重试；累计 token 用量并按配置单价估算成本。
+- **模型调用增强**：provider 默认 SSE 流式输出，网页能看到节流后的实时增量；429/5xx/超时按指数退避重试；累计 token 用量并按配置单价估算成本。入模前脱敏按类型记录替换计数（`model.step.redactions` / `tool.redaction`），`/metrics` 暴露 `aiops_model_redactions_total{kind}` 和开关状态。
 - **通用限流**：API/MCP 认证后按账号、未认证按客户端 IP，写请求再按账号、登录按 IP 分别限流，超限 429 + `Retry-After`；配置 Redis 时多副本共享计数，Redis 不可用时退回进程内计数。已验证会话和 API key 默认缓存 3 秒，减少每请求的认证查询；吊销事件通过 Redis 立即广播到所有副本。
 - **部署与备份**：多阶段 Docker 镜像、非 root + 只读根文件系统、Docker Compose、K8s 单副本清单和多副本 overlay、加密备份/恢复脚本和 K8s CronJob。
-- **告警接入**：夜莺 v6（单规则回调/全局 Webhook）和 Alertmanager 推告警到 `/api/hooks/alerts/<sourceId>`，平台按严重级别阈值自动发起**只读**排查（不暴露变更工具、不产生审批），结果回推指定通知渠道或留在平台任务页；接入源 Token 只存 SHA-256。
+- **告警接入**：夜莺 v6（单规则回调/全局 Webhook）和 Alertmanager 推告警到 `/api/hooks/alerts/<sourceId>`，平台按严重级别阈值自动发起**只读**排查（不暴露变更工具、不产生审批），同一拓扑（node / namespace+workload / service）的告警在窗口内聚合成一个事件和一条任务，结果回推指定通知渠道或留在平台任务页；接入源 Token 只存 SHA-256。
 - **可观测性**：`/health`、`/ready`、Prometheus `/metrics`、JSON 日志、安全事件和可选通知（钉钉/企业微信/通用 webhook）。
 
 ## 架构

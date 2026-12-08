@@ -535,6 +535,18 @@ textarea:focus, input:focus, select:focus {
 .composer-row .number-field { flex: 0 0 220px; }
 .composer-row button[type="submit"] { flex: 0 0 auto; }
 
+/* 模型页：入模前脱敏开关卡，和 provider 表格分隔开。 */
+.redaction-card { margin-bottom: 16px; }
+.redaction-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.redaction-head .panel-title { flex: 1 1 auto; }
+.redaction-card .notice { margin: 12px 0 0; }
+.redaction-card code { font-size: 12px; }
+
 /* 通知页：设置卡带标题和说明，Webhook 列表的标题、数量和动作放在同一条工具栏。 */
 .panel-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .panel-title .meta { margin-top: 0; }
@@ -1333,6 +1345,7 @@ details.card[open] > summary { padding-bottom: 10px; border-bottom: 1px solid va
 .pill.read, .pill.approved { background: var(--ok-bg); color: var(--ok); }
 .pill.dsh { background: #f5e8ff; color: #722ed1; }
 .pill.alert { background: #fff1f0; color: #cf1322; }
+.pill.incident { background: #e6f4ff; color: #0958d9; }
 .pill.mutate { background: var(--warn-bg); color: var(--warn); }
 
 /* 表格里的运行状态：小圆点 + 文字，扫一眼就能区分正常、告警和失败。 */

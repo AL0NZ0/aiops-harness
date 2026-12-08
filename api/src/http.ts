@@ -14,7 +14,7 @@ import { PlatformError } from './errors.ts'
 import { cacheKey, isCacheableGetPath, ResponseCache, responseCacheTtl } from './http-cache.ts'
 import { log } from './log.ts'
 import { createMcpEndpoint, type McpEndpoint } from './mcp-http.ts'
-import { incCounter, observeHttpRequest, renderMetrics } from './metrics.ts'
+import { incCounter, observeHttpRequest, renderMetrics, setModelRedactionEnabled } from './metrics.ts'
 import { RedisBackedLimiter, rateLimitConfig, type RateLimitConfig } from './rate-limit.ts'
 import type { RedisCoordinator } from './redis.ts'
 import type { ModelProviderStore, ModelRegistry } from './model-providers.ts'
@@ -1068,6 +1068,7 @@ function match(method: string, pathname: string): { params: Record<string, strin
     { method: 'POST', pattern: /^\/api\/alert-sources\/([^/]+)\/test$/, handle: testAlertSource },
     { method: 'GET', pattern: /^\/api\/model-providers$/, handle: listModelProviders },
     { method: 'POST', pattern: /^\/api\/model-providers$/, handle: saveModelProvider },
+    { method: 'PUT', pattern: /^\/api\/model-redaction$/, handle: saveModelRedaction },
     { method: 'PUT', pattern: /^\/api\/model-providers\/([^/]+)$/, handle: saveModelProvider },
     { method: 'DELETE', pattern: /^\/api\/model-providers\/([^/]+)$/, handle: deleteModelProvider },
     { method: 'POST', pattern: /^\/api\/model-providers\/([^/]+)\/test$/, handle: probeModelProvider },
@@ -1496,7 +1497,29 @@ function requireConfigAdmin(ctx: Ctx): void {
 }
 
 async function listModelProviders(ctx: Ctx): Promise<void> {
-  sendJson(ctx.res, 200, { providers: ctx.modelProviders ? await ctx.modelProviders.list() : [] })
+  sendJson(ctx.res, 200, {
+    providers: ctx.modelProviders ? await ctx.modelProviders.list() : [],
+    redaction: ctx.modelProviders ? await ctx.modelProviders.getRedaction() : 'standard',
+  })
+}
+
+async function saveModelRedaction(ctx: Ctx): Promise<void> {
+  requireConfigAdmin(ctx)
+  if (!ctx.modelProviders) throw new PlatformError('当前没有模型 provider 存储', 409, 'conflict')
+  const body = await readJson(ctx.req)
+  const value = typeof body.redaction === 'string' ? body.redaction : ''
+  const before = await ctx.modelProviders.getRedaction()
+  let redaction
+  try {
+    redaction = await ctx.modelProviders.setRedaction(value)
+  } catch (error) {
+    throw new PlatformError(error instanceof Error ? error.message : '脱敏开关不合法', 400, 'bad_request')
+  }
+  if (redaction !== before) {
+    setModelRedactionEnabled(redaction !== 'off')
+    await auditConfig(ctx, 'model_redaction_changed', { from: before, to: redaction })
+  }
+  sendJson(ctx.res, 200, { redaction })
 }
 
 async function saveModelProvider(ctx: Ctx): Promise<void> {

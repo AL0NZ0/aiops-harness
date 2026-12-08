@@ -1,5 +1,6 @@
 import { FileJsonDocBackend, type JsonDocBackend } from './json-doc.ts'
 import { OpenAiCompatibleModel, type ChatModel } from './model.ts'
+import type { RedactionMode } from './model-redaction.ts'
 import { plaintextCodec, type SecretCodec } from './secret-box.ts'
 
 /**
@@ -70,6 +71,7 @@ const KEYS = new Set([
 
 export class ModelProviderStore {
   private providers: ModelProvider[] | undefined
+  private redaction: RedactionMode = 'standard'
   private version = 0
   private revision = 0
   private loadPromise: Promise<void> | undefined
@@ -94,6 +96,24 @@ export class ModelProviderStore {
   async all(): Promise<ModelProvider[]> {
     await this.load()
     return clone(this.providers!)
+  }
+
+  /** 全局入模前脱敏开关；默认 standard，保存后对所有 provider 生效。 */
+  async getRedaction(): Promise<RedactionMode> {
+    await this.load()
+    return this.redaction
+  }
+
+  async setRedaction(mode: string): Promise<RedactionMode> {
+    if (mode !== 'standard' && mode !== 'off') throw new Error('redaction 只能是 standard 或 off')
+    return this.enqueue(async () => {
+      await this.load()
+      if (this.redaction === mode) return this.redaction
+      this.revision += 1
+      this.redaction = mode
+      await this.persist()
+      return this.redaction
+    })
   }
 
   async upsert(value: unknown): Promise<ModelProviderView> {
@@ -161,6 +181,7 @@ export class ModelProviderStore {
     if (this.version !== before || this.revision !== revision) return
     const parsed = this.parse(doc.body)
     this.providers = parsed.providers
+    this.redaction = parsed.redaction
     this.version = doc.version
     if (parsed.needsMigration) await this.persist()
   }
@@ -170,14 +191,21 @@ export class ModelProviderStore {
     this.version = doc.version
     const parsed = this.parse(doc.body)
     this.providers = parsed.providers
+    this.redaction = parsed.redaction
     if (parsed.needsMigration) await this.persist()
   }
 
-  private parse(raw: string | null): { providers: ModelProvider[]; needsMigration: boolean } {
-    if (raw === null) return { providers: [], needsMigration: false }
+  private parse(raw: string | null): { providers: ModelProvider[]; redaction: RedactionMode; needsMigration: boolean } {
+    if (raw === null) return { providers: [], redaction: 'standard', needsMigration: false }
     const parsed: unknown = JSON.parse(raw)
-    const value = Array.isArray(parsed) ? parsed : (parsed as { providers?: unknown })?.providers
+    const record = isRecord(parsed) ? parsed : undefined
+    const value = Array.isArray(parsed) ? parsed : record?.providers
     if (value !== undefined && !Array.isArray(value)) throw new Error('data/model-providers.json 的 providers 必须是数组')
+    const rawRedaction = record?.redaction
+    if (rawRedaction !== undefined && rawRedaction !== 'standard' && rawRedaction !== 'off') {
+      throw new Error('data/model-providers.json 的 redaction 只能是 standard 或 off')
+    }
+    const redaction: RedactionMode = rawRedaction === 'off' ? 'off' : 'standard'
     const names = new Set<string>()
     let needsMigration = false
     const providers = (value ?? []).map((item, index) => {
@@ -204,6 +232,7 @@ export class ModelProviderStore {
         defaultSeen = true
         return provider
       }),
+      redaction,
       needsMigration,
     }
   }
@@ -213,7 +242,10 @@ export class ModelProviderStore {
       ...provider,
       ...(provider.apiKey ? { apiKey: this.codec.encrypt(provider.apiKey) } : {}),
     }))
-    this.version = await this.backend.write(JSON.stringify({ providers }, null, 2), this.version)
+    this.version = await this.backend.write(
+      JSON.stringify({ providers, redaction: this.redaction }, null, 2),
+      this.version,
+    )
   }
 }
 
@@ -223,6 +255,11 @@ export class ModelRegistry {
     private readonly store: ModelProviderStore,
     private readonly fallback?: ResolvedModel,
   ) {}
+
+  /** 全局入模前脱敏开关，与 provider 选择无关。 */
+  async redaction(): Promise<RedactionMode> {
+    return this.store.getRedaction()
+  }
 
   async resolve(choice: ModelChoice = {}): Promise<ResolvedModel | undefined> {
     const providers = await this.store.all()
