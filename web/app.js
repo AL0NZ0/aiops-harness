@@ -166,6 +166,7 @@ const VIEW_LABELS = {
   model: '模型',
   notifications: '通知',
   'alert-sources': '告警接入',
+  dingtalk: '钉钉机器人',
   settings: '安全设置',
   keys: 'API Key',
   users: '用户管理',
@@ -173,7 +174,7 @@ const VIEW_LABELS = {
 }
 
 const ASSET_VIEWS = ['asset-list', 'credentials']
-const CAP_VIEWS = ['tools', 'skills', 'mcp', 'model', 'notifications', 'alert-sources']
+const CAP_VIEWS = ['tools', 'skills', 'mcp', 'model', 'notifications', 'alert-sources', 'dingtalk']
 const ACCOUNT_VIEWS = ['settings', 'keys', 'users', 'security']
 
 const NAV_GROUPS = [
@@ -296,6 +297,12 @@ const state = {
   alertSourceNoticeTone: '',
   alertSourceToken: '',
   alertSourcePath: '',
+  dingtalk: null,
+  dingtalkLoaded: false,
+  dingtalkFormLoaded: false,
+  dingtalkBusy: false,
+  dingtalkNotice: '',
+  dingtalkNoticeTone: '',
   errorSource: '',
   features: {},
   skillOptions: null,
@@ -722,6 +729,9 @@ function renderActors() {
     const node = $(`#${id}`)
     if (node) node.disabled = !canSubmit(person)
   }
+  // 钉钉机器人配置等同平台凭据，只给管理员入口；API key 和普通账号也拿不到接口。
+  const dingTalkNav = document.querySelector('[data-view="dingtalk"]')
+  if (dingTalkNav) dingTalkNav.hidden = !isAdmin()
   syncAccountNav()
 }
 
@@ -1971,6 +1981,73 @@ async function loadAlertSources(force = false) {
   state.alertSourcesLoaded = true
 }
 
+function dingTalkStatusLabel(status) {
+  if (!status?.enabled) return stateLabel('未启用', 'muted')
+  if (status.error) return stateLabel('连接失败', 'bad')
+  if (status.connected) return stateLabel('已连接', 'ok')
+  if (status.standby) return stateLabel('等待主副本', 'warn')
+  return stateLabel('连接中', 'warn')
+}
+
+function dingTalkActorOptions(current) {
+  const eligible = (state.actors || []).filter((person) =>
+    (person.roles || []).some((role) => role === 'operator' || role === 'admin'))
+  if (current && !eligible.some((person) => person.id === current)) {
+    eligible.push(state.actors.find((person) => person.id === current) || { id: current, name: current, roles: [] })
+  }
+  return eligible
+}
+
+/**
+ * 只把服务端配置填进表单：AppSecret 永不回显，留空表示保持原值。
+ * 保存后显式调用一次，轮询不会覆盖正在编辑的内容。
+ */
+function fillDingTalkForm(config) {
+  const form = $('#dingtalk-form')
+  if (!form) return
+  form.elements.namedItem('appKey').value = config?.appKey || ''
+  const secret = form.elements.namedItem('appSecret')
+  secret.value = ''
+  secret.placeholder = config?.hasAppSecret ? '已保存，留空保持原值' : '钉钉开放平台 → 凭证与基础信息'
+  form.elements.namedItem('allowedStaffIds').value = (config?.allowedStaffIds || []).join('\n')
+  form.elements.namedItem('enabled').checked = Boolean(config?.enabled)
+  const select = form.elements.namedItem('actorId')
+  select.innerHTML = dingTalkActorOptions(config?.actorId)
+    .map((person) => `<option value="${esc(person.id)}">${esc(person.name)}（${esc(roleLabel(person.roles || []))}）</option>`)
+    .join('')
+  if (config?.actorId) select.value = config.actorId
+  state.dingtalkFormLoaded = true
+}
+
+function renderDingTalk() {
+  const status = $('#dingtalk-status')
+  if (status) status.innerHTML = dingTalkStatusLabel(state.dingtalk?.status)
+  const notice = $('#dingtalk-notice')
+  if (notice) {
+    notice.hidden = !state.dingtalkNotice
+    notice.textContent = state.dingtalkNotice
+    notice.className = `notice ${state.dingtalkNoticeTone === 'error' ? 'error' : state.dingtalkNoticeTone === 'warn' ? 'warn' : 'ok'}`
+  }
+  for (const button of ['#dingtalk-save', '#dingtalk-test']) {
+    const node = $(button)
+    if (node) node.disabled = state.dingtalkBusy
+  }
+}
+
+async function loadDingTalkBot(force = false) {
+  if (!isAdmin()) return
+  if (state.dingtalkLoaded && state.dingtalkFormLoaded && !force) return
+  try {
+    state.dingtalk = await api('GET', '/api/dingtalk-bot')
+    state.dingtalkLoaded = true
+    if (!state.dingtalkFormLoaded) fillDingTalkForm(state.dingtalk.config)
+  } catch (error) {
+    state.dingtalk = null
+    state.dingtalkNotice = error.message
+    state.dingtalkNoticeTone = 'error'
+  }
+}
+
 function credentialById(id) {
   return state.credentials.find((item) => item.id === id)
 }
@@ -3148,6 +3225,7 @@ function render() {
   if (state.view === 'model') renderModel()
   if (state.view === 'notifications') renderNotifications()
   if (state.view === 'alert-sources') renderAlertSources()
+  if (state.view === 'dingtalk') renderDingTalk()
   if (ACCOUNT_VIEWS.includes(state.view)) renderAccount()
 }
 
@@ -3285,6 +3363,7 @@ async function refresh(options = {}) {
       state.alertSources = (await api('GET', '/api/alert-sources')).sources || []
       state.alertSourcesLoaded = true
     }
+    if (state.view === 'dingtalk' && isAdmin()) await loadDingTalkBot(force)
     if (state.view === 'mcp') {
       try {
         const result = await api('GET', '/api/mcp-servers')
@@ -3366,6 +3445,10 @@ function clearTransientFeedback() {
   state.notificationNoticeTone = ''
   state.alertSourceNotice = ''
   state.alertSourceNoticeTone = ''
+  state.dingtalkNotice = ''
+  state.dingtalkNoticeTone = ''
+  state.dingtalkLoaded = false
+  state.dingtalkFormLoaded = false
   paintKeyTokens()
   for (const selector of ['#alert-token', '#known-hosts-notice']) {
     const node = $(selector)
@@ -5238,6 +5321,70 @@ $('#alert-source-table').addEventListener('click', async (event) => {
     state.alertSourceNoticeTone = 'error'
   }
   renderAlertSources()
+})
+
+$('#dingtalk-form')?.addEventListener('submit', (event) => {
+  event.preventDefault()
+  $('#dingtalk-save')?.click()
+})
+
+$('#dingtalk-save')?.addEventListener('click', async () => {
+  const form = $('#dingtalk-form')
+  if (!form || state.dingtalkBusy) return
+  state.dingtalkBusy = true
+  const payload = {
+    enabled: form.elements.namedItem('enabled').checked,
+    appKey: form.elements.namedItem('appKey').value.trim(),
+    allowedStaffIds: form.elements.namedItem('allowedStaffIds').value
+      .split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
+    actorId: form.elements.namedItem('actorId').value,
+  }
+  // 留空表示保持已保存的 AppSecret；只有用户输入时才提交，避免覆盖成空值。
+  const appSecret = form.elements.namedItem('appSecret').value.trim()
+  if (appSecret) payload.appSecret = appSecret
+  renderDingTalk()
+  try {
+    const result = await api('POST', '/api/dingtalk-bot', payload)
+    state.dingtalk = result
+    state.dingtalkLoaded = true
+    state.dingtalkFormLoaded = false
+    fillDingTalkForm(result.config)
+    state.dingtalkNotice = result.config.enabled
+      ? '配置已保存，主副本正在建立 Stream 连接；状态会在几秒内刷新。'
+      : '配置已保存，机器人处于停用状态。'
+    state.dingtalkNoticeTone = 'ok'
+  } catch (error) {
+    state.dingtalkNotice = error.message
+    state.dingtalkNoticeTone = 'error'
+  } finally {
+    state.dingtalkBusy = false
+    renderDingTalk()
+  }
+})
+
+$('#dingtalk-test')?.addEventListener('click', async () => {
+  const form = $('#dingtalk-form')
+  if (!form || state.dingtalkBusy) return
+  state.dingtalkBusy = true
+  renderDingTalk()
+  try {
+    const body = {}
+    const appKey = form.elements.namedItem('appKey').value.trim()
+    const appSecret = form.elements.namedItem('appSecret').value.trim()
+    if (appKey) body.appKey = appKey
+    if (appSecret) body.appSecret = appSecret
+    const { result } = await api('POST', '/api/dingtalk-bot/test', body)
+    state.dingtalkNotice = result.ok
+      ? `钉钉凭据校验通过（${result.latencyMs} ms），可以保存启用。`
+      : `钉钉凭据校验失败：${result.message}`
+    state.dingtalkNoticeTone = result.ok ? 'ok' : 'error'
+  } catch (error) {
+    state.dingtalkNotice = error.message
+    state.dingtalkNoticeTone = 'error'
+  } finally {
+    state.dingtalkBusy = false
+    renderDingTalk()
+  }
 })
 
 $('#logout')?.addEventListener('click', async () => {

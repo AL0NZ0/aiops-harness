@@ -13,6 +13,12 @@ import { AuthError, AuthService, hashToken, toPublicUser, type ApiKeyView } from
 import type { ApiKeyRecord, ApiScope, SessionRecord, UserRecord } from './auth-store.ts'
 import { buildClientConfig, clientBaseUrl, type ClientConfig } from './client-config.ts'
 import { isTransientDbError } from './db-errors.ts'
+import {
+  defaultDingTalkBotView,
+  probeDingTalkCredentials,
+  type DingTalkBotManager,
+  type DingTalkBotStore,
+} from './dingtalk-bot.ts'
 import { PlatformError } from './errors.ts'
 import { cacheKey, isCacheableGetPath, ResponseCache, responseCacheTtl } from './http-cache.ts'
 import { log } from './log.ts'
@@ -41,6 +47,9 @@ interface ServerOptions {
   /** 通知配置；不传时通知配置接口返回空数据。 */
   notifications?: NotificationStore
   notifier?: Notifier
+  /** 钉钉机器人配置和运行状态；不传时接口返回未启用。 */
+  dingtalkBot?: DingTalkBotStore
+  dingtalkBotManager?: DingTalkBotManager
   /** TLS 证书；设置后 createServer 走 HTTPS。 */
   tls?: { cert: Buffer | string; key: Buffer | string }
   /** 配置后限流跨副本共享；required 时 /ready 同时检查 Redis。 */
@@ -72,6 +81,8 @@ interface Ctx {
   agentMaxStepsFallback?: number
   notifications?: NotificationStore
   notifier?: Notifier
+  dingtalkBot?: DingTalkBotStore
+  dingtalkBotManager?: DingTalkBotManager
   mcp: McpEndpoint
 }
 
@@ -395,6 +406,8 @@ async function handle(
       : {}),
     ...(options.notifications ? { notifications: options.notifications } : {}),
     ...(options.notifier ? { notifier: options.notifier } : {}),
+    ...(options.dingtalkBot ? { dingtalkBot: options.dingtalkBot } : {}),
+    ...(options.dingtalkBotManager ? { dingtalkBotManager: options.dingtalkBotManager } : {}),
     mcp,
   }
   const route = match(method, url.pathname)
@@ -1083,6 +1096,9 @@ function match(method: string, pathname: string): { params: Record<string, strin
     { method: 'DELETE', pattern: /^\/api\/model-providers\/([^/]+)$/, handle: deleteModelProvider },
     { method: 'POST', pattern: /^\/api\/model-providers\/([^/]+)\/test$/, handle: probeModelProvider },
     { method: 'POST', pattern: /^\/api\/model-providers\/([^/]+)\/models\/refresh$/, handle: discoverModelProvider },
+    { method: 'GET', pattern: /^\/api\/dingtalk-bot$/, handle: getDingTalkBot },
+    { method: 'POST', pattern: /^\/api\/dingtalk-bot$/, handle: saveDingTalkBot },
+    { method: 'POST', pattern: /^\/api\/dingtalk-bot\/test$/, handle: testDingTalkBot },
     { method: 'GET', pattern: /^\/api\/notifications$/, handle: listNotifications },
     { method: 'PUT', pattern: /^\/api\/notifications$/, handle: saveNotificationSettings },
     { method: 'POST', pattern: /^\/api\/notifications\/webhooks$/, handle: saveNotificationWebhook },
@@ -1670,6 +1686,92 @@ async function discoverModelProvider(ctx: Ctx): Promise<void> {
   } catch (error) {
     throw new PlatformError(error instanceof Error ? error.message : '拉取模型列表失败', 502, 'bad_gateway')
   }
+}
+
+/**
+ * 钉钉机器人配置保存了能代表平台身份建任务的凭据，只允许管理员网页会话修改；
+ * API key、header 身份和普通账号都不能读写。
+ */
+function requireDingTalkAdmin(ctx: Ctx): void {
+  if (ctx.auth.method !== 'session' || !ctx.auth.user) {
+    throw new PlatformError('钉钉机器人配置只能用网页登录会话管理', 403, 'forbidden')
+  }
+  if (!ctx.auth.user.roles.includes('admin')) throw new PlatformError('需要管理员权限', 403, 'forbidden')
+}
+
+function dingTalkStatus(ctx: Ctx, enabled: boolean) {
+  return ctx.dingtalkBotManager?.status(enabled) ?? {
+    enabled,
+    standby: false,
+    running: false,
+    connected: false,
+  }
+}
+
+async function getDingTalkBot(ctx: Ctx): Promise<void> {
+  requireDingTalkAdmin(ctx)
+  const config = ctx.dingtalkBot ? await ctx.dingtalkBot.view() : defaultDingTalkBotView()
+  sendJson(ctx.res, 200, { config, status: dingTalkStatus(ctx, config.enabled) })
+}
+
+async function saveDingTalkBot(ctx: Ctx): Promise<void> {
+  requireDingTalkAdmin(ctx)
+  if (!ctx.dingtalkBot) throw new PlatformError('当前没有钉钉机器人配置存储', 409, 'conflict')
+  const body = await readJson(ctx.req)
+  const before = await ctx.dingtalkBot.get()
+  const actorId = typeof body.actorId === 'string' ? body.actorId.trim() : before.actorId
+  if (actorId) {
+    let actor
+    try {
+      actor = ctx.platform.requireActor(actorId)
+    } catch {
+      throw new PlatformError('任务归属账号不存在或已停用', 400, 'bad_request')
+    }
+    if (!actor.roles.includes('operator') && !actor.roles.includes('admin')) {
+      throw new PlatformError('任务归属账号必须有 operator 或 admin 角色', 400, 'bad_request')
+    }
+  }
+  let config
+  try {
+    config = await ctx.dingtalkBot.save(body)
+  } catch (error) {
+    throw new PlatformError(error instanceof Error ? error.message : '钉钉机器人配置不合法', 400, 'bad_request')
+  }
+  // 主副本立即按新配置重建连接；非主副本只更新页面，连接由主副本的定时同步接管。
+  try {
+    await ctx.dingtalkBotManager?.sync()
+  } catch (error) {
+    log.warn('保存后同步钉钉机器人失败', { error })
+  }
+  await auditConfig(ctx, 'dingtalk_bot_saved', {
+    enabled: config.enabled,
+    appKey: config.appKey,
+    actorId: config.actorId,
+    allowedStaffIds: config.allowedStaffIds.length,
+    hasAppSecret: config.hasAppSecret,
+  })
+  sendJson(ctx.res, 200, { config, status: dingTalkStatus(ctx, config.enabled) })
+}
+
+async function testDingTalkBot(ctx: Ctx): Promise<void> {
+  requireDingTalkAdmin(ctx)
+  if (!ctx.dingtalkBot) throw new PlatformError('当前没有钉钉机器人配置存储', 409, 'conflict')
+  const body = await readJson(ctx.req)
+  const saved = await ctx.dingtalkBot.get()
+  const typedKey = typeof body.appKey === 'string' ? body.appKey.trim() : ''
+  const typedSecret = typeof body.appSecret === 'string' ? body.appSecret.trim() : ''
+  const appKey = typedKey || saved.appKey
+  const appSecret = typedSecret || saved.appSecret
+  if (!appKey || !appSecret) {
+    throw new PlatformError('请先填写 AppKey 和 AppSecret', 400, 'bad_request')
+  }
+  const result = await probeDingTalkCredentials({ appKey, appSecret })
+  await auditConfig(ctx, 'dingtalk_bot_tested', {
+    ok: result.ok,
+    appKey,
+    latencyMs: result.latencyMs,
+  })
+  sendJson(ctx.res, 200, { result })
 }
 
 /**

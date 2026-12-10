@@ -18,6 +18,8 @@ const {
   agentMaxStepsFallback,
   notifications,
   notifier,
+  dingtalkBot,
+  dingtalkBotManager,
   redis,
 } = await compose(configPath)
 
@@ -42,6 +44,7 @@ if (role === 'worker') {
         // 先停止领取并等待运行中任务自然结束，超时后中止并标失败；
         // 真正挂死、来不及收尾的任务保留心跳记录，由其他副本的孤儿回收处理。
         await platform.shutdownTasks()
+        await dingtalkBotManager.stop()
         await platform.close()
         await redis?.close()
       } catch (error) {
@@ -93,6 +96,8 @@ function startHttp(): void {
       ...(agentMaxStepsFallback !== undefined ? { agentMaxStepsFallback } : {}),
       notifications,
       notifier,
+      dingtalkBot,
+      dingtalkBotManager,
       ...(redis ? { redis } : {}),
       ...(tls ? { tls } : {}),
     })
@@ -128,6 +133,7 @@ function startHttp(): void {
         void (async () => {
           try {
             await drained
+            await dingtalkBotManager.stop()
             await platform.close()
           } catch (closeError) {
             log.error('关闭平台资源失败', { error: closeError })

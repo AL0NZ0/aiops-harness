@@ -8,6 +8,7 @@ import { AssetStore } from './assets.ts'
 import type { AssetProbeResult } from './asset-probe.ts'
 import { createAssetTools } from './asset-tools.ts'
 import { CredentialStore } from './credentials.ts'
+import { DingTalkBotManager, DingTalkBotStore } from './dingtalk-bot.ts'
 import { McpServerStore, validateMcpServers } from './mcp-servers.ts'
 import { MySqlStore, type MySqlConfig } from './mysql-store.ts'
 import type { Store } from './store.ts'
@@ -49,6 +50,8 @@ export interface RunningConfig {
   agentMaxStepsFallback?: number
   notifications: NotificationStore
   notifier: Notifier
+  dingtalkBot: DingTalkBotStore
+  dingtalkBotManager: DingTalkBotManager
   /** 配置了 AIOPS_REDIS_URL 时存在；不配置则所有协调能力退回单进程。 */
   redis?: RedisCoordinator
 }
@@ -112,6 +115,10 @@ export async function compose(
   const alertSourcesFile = resolvePath(process.env.AIOPS_ALERT_SOURCES_FILE ?? 'data/alert-sources.json')
   const alertSources = new AlertSourceStore(alertSourcesFile, docBackend('alert-sources', alertSourcesFile))
   await alertSources.list()
+  // 钉钉机器人配置：AppSecret 加密落盘，文件损坏必须阻断启动。
+  const dingtalkBotFile = resolvePath(process.env.AIOPS_DINGTALK_BOT_FILE ?? 'data/dingtalk-bot.json')
+  const dingtalkBot = new DingTalkBotStore(docBackend('dingtalk-bot', dingtalkBotFile), secretBox)
+  await dingtalkBot.get()
   const assetsFile = resolvePath(optionalText(config.assetsFile) ?? 'data/assets.json')
   const assets = new AssetStore(assetsFile, undefined, secretBox, docBackend('assets', assetsFile))
   const credentialsFile = resolvePath(optionalText(config.credentialsFile) ?? 'data/credentials.json')
@@ -297,6 +304,18 @@ export async function compose(
     securityEvent,
   })
   await platform.loadToolPolicies()
+  // 钉钉单聊机器人：只在主副本维持 Stream 连接；非主副本和停用状态都保持断开。
+  const dingtalkBotManager = new DingTalkBotManager({
+    store: dingtalkBot,
+    platform,
+    isLeader: () => leader.isLeader(),
+  })
+  const syncDingTalk = (): void => {
+    void dingtalkBotManager.sync().catch((error) => log.warn('同步钉钉机器人配置失败', { error }))
+  }
+  void syncDingTalk()
+  const dingtalkSyncTimer = setInterval(syncDingTalk, 5_000)
+  dingtalkSyncTimer.unref?.()
   if (role !== 'api') {
     // 队列模式先回收 running/等审批的中断任务，再启动 worker 继续消费残留的 queued 任务。
     // worker 没设实例号时回收会覆盖所有副本的任务，必须跳过；单进程 all 保持原来的全量回收。
@@ -454,6 +473,8 @@ export async function compose(
     ...(agentLimits.maxSteps !== undefined ? { agentMaxStepsFallback: agentLimits.maxSteps } : {}),
     notifications,
     notifier,
+    dingtalkBot,
+    dingtalkBotManager,
     ...(redis ? { redis } : {}),
   }
 }

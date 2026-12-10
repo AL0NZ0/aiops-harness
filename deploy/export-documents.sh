@@ -1,5 +1,5 @@
 #!/bin/sh
-# 把 MySQL documents 表里的七份运行配置导出成旧的 data/*.json。
+# 把 MySQL documents 表里的运行配置导出成旧的 data/*.json。
 # 仅在回滚到 0.4.4 及更早版本前使用；0.4.5 运行时以 documents 表为准。
 # 用法（在仓库根目录）：./deploy/export-documents.sh [输出目录，默认 data]
 set -eu
@@ -18,7 +18,7 @@ fi
 mkdir -p "$DATA_DIR"
 chmod 700 "$DATA_DIR"
 
-for name in assets credentials mcp-servers model-providers notifications alert-sources tool-policies; do
+for name in assets credentials mcp-servers model-providers notifications alert-sources tool-policies dingtalk-bot; do
   body=$(
     $COMPOSE exec -T mysql sh -c \
       'MYSQL_PWD="$MYSQL_PASSWORD" mysql -u"$MYSQL_USER" "$MYSQL_DATABASE" -N -r -e "SELECT body FROM documents WHERE name = '\''$1'\''"' \

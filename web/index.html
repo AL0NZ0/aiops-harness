@@ -81,6 +81,10 @@
                 <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.4 14 13.4H2L8 2.4Z"/><path d="M8 6.4v3.1M8 11.6v.1"/></svg>
                 <span>告警接入</span>
               </button>
+              <button type="button" data-view="dingtalk">
+                <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.2" y="3.2" width="11.6" height="9.6" rx="2.4"/><circle cx="5.7" cy="8" r="1"/><circle cx="10.3" cy="8" r="1"/><path d="M5.8 11h4.4"/></svg>
+                <span>钉钉机器人</span>
+              </button>
             </div>
           </div>
           <div class="nav-group account-nav">
@@ -858,6 +862,48 @@
           <button type="button" class="ghost" id="alert-source-cancel">取消</button>
         </div>
         <p class="hint">夜莺 v6 在告警规则里填「回调地址」，或使用通知媒介 Webhook；Alertmanager 配 receiver 的 webhook_configs.url。请求头加 Authorization: Bearer &lt;token&gt;。</p>
+      </form>
+    </section>
+
+    <section id="view-dingtalk" class="view">
+      <div class="page-head">
+        <h1>钉钉机器人</h1>
+        <p>用钉钉单聊创建平台任务，Stream 模式不需要公网 IP；变更仍走网页审批，聊天里不能批准</p>
+      </div>
+      <form id="dingtalk-form" class="card" autocomplete="off">
+        <div class="panel-head">
+          <div class="panel-title">
+            <strong>AIOps Harness 机器人</strong>
+            <span class="meta" id="dingtalk-status">未启用</span>
+          </div>
+          <div class="card-actions">
+            <button type="button" class="ghost" id="dingtalk-test">测试连接</button>
+            <button type="button" class="primary" id="dingtalk-save">保存</button>
+          </div>
+        </div>
+        <p id="dingtalk-notice" class="notice" hidden></p>
+        <div class="composer-row">
+          <label class="title-field">
+            AppKey
+            <input name="appKey" maxlength="128" placeholder="钉钉开放平台 → 凭证与基础信息" />
+          </label>
+          <label class="title-field">
+            AppSecret
+            <input name="appSecret" type="password" autocomplete="new-password" placeholder="已保存，留空保持原值" />
+          </label>
+        </div>
+        <div class="composer-row">
+          <label class="title-field">
+            允许的钉钉 staffId
+            <textarea name="allowedStaffIds" rows="3" placeholder="每行一个。留空时机器人会拒绝并回复你的 staffId，加到白名单后再保存。"></textarea>
+          </label>
+          <label class="title-field">
+            任务归属账号
+            <select name="actorId" id="dingtalk-actor"></select>
+          </label>
+        </div>
+        <label class="checkbox-row"><input type="checkbox" name="enabled" /> 启用机器人（保存后由主副本建立 Stream 连接）</label>
+        <p class="hint">AppSecret 用 AES-256-GCM 加密保存，页面和审计只显示是否已配置。机器人只处理单聊和白名单 staffId；任务通过配置账号运行平台模型循环，只读排查自动执行，变更工具仍生成审批。Stream 模式由平台主动连钉钉，不需要公网回调地址。</p>
       </form>
     </section>
 
