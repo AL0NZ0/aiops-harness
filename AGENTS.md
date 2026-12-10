@@ -33,7 +33,7 @@ deploy/                  Dockerfile、备份/恢复脚本、K8s 清单
 harness/                 不放任何引擎源码
 ```
 
-改 logo 时要同时更新 `web/logo.png` 和 `web/index.html` 里的内嵌 data URI，只换文件不会更新页面。
+改 logo 时要同时更新 `web/logo.png` 和 `web/index.html` 里的内嵌 data URI，只换文件不会更新页面。侧边栏是白底，内嵌的是深色版（品牌白字改成 `#1d2129`，绿色 A 保留），换 logo 时要重新生成，否则白字在白底上看不见。
 
 ## 部署相关
 
