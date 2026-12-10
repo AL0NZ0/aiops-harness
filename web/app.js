@@ -2243,12 +2243,12 @@ function renderAssetTable() {
       <td>${esc(asset.sshJumpAsset || '-')}</td>
       <td>${asset.sshHostKeyFingerprint ? `<span class="pill read" title="${esc(asset.sshHostKeyFingerprint)}">已信任</span>` : '<span class="pill">未信任</span>'}</td>
       <td>${probePill(asset)}</td>
-      <td class="row-actions">
+      <td><div class="row-actions">
         <button type="button" class="link" data-edit-asset="${esc(asset.name)}">编辑</button>
         <button type="button" class="link" data-test-ssh="${esc(asset.name)}">测试连接</button>
         <button type="button" class="link" data-check-hostkey="${esc(asset.name)}">校验主机密钥</button>
         <button type="button" class="link danger-link" data-delete-asset="${esc(asset.name)}">删除</button>
-      </td>
+      </div></td>
     </tr>
   `).join('') : `<tr><td colspan="12" class="empty">${all.length ? '没有匹配的资产，换个关键字试试。' : '还没有资产。点「新增资产」录入。'}</td></tr>`
   const credentialsSignature = state.credentials.map((item) => `${item.id}:${item.name}:${item.type}`).join('|')
