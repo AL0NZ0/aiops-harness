@@ -5706,8 +5706,6 @@ async function loadSession(sessionRequest, actorsRequest) {
   const actorsBody = await actorsRequest
   if (Array.isArray(actorsBody?.actors) && actorsBody.actors.length > 0) state.actors = actorsBody.actors
   if (!state.actors.some((person) => person.id === self.id)) state.actors.unshift(self)
-  const label = $('#who-label')
-  if (label) label.textContent = '当前用户'
   $('#who')?.classList.add('single')
   const logoutButton = $('#logout')
   if (logoutButton) logoutButton.hidden = false

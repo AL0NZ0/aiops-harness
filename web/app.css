@@ -202,19 +202,48 @@ h1, h2 { margin: 0; font-weight: 600; }
   line-height: 1;
 }
 .tabs em:empty { display: none; }
-.sidebar-foot {
+.sidebar-user {
   margin-top: auto;
-  padding: 14px 24px;
-  border-top: 1px solid var(--sidebar-line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--line-soft);
+}
+.sidebar-user-meta { display: flex; flex-direction: column; min-width: 0; }
+.sidebar-version {
+  margin-top: 2px;
   color: var(--muted);
   font-size: 11px;
-}
-.sidebar-version {
-  margin-left: 6px;
   opacity: 0.75;
   font-variant-numeric: tabular-nums;
 }
 .sidebar-version:empty { display: none; }
+.sidebar-user .logout {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--sidebar-muted);
+  font-size: 12px;
+}
+.sidebar-user .logout:hover { background: var(--accent-soft); color: var(--accent); }
+.logout-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
 
 .main {
   min-width: 0;
@@ -242,31 +271,23 @@ h1, h2 { margin: 0; font-weight: 600; }
 }
 .crumb-sep { color: var(--line-strong); }
 #crumb-page { color: var(--ink); font-weight: 500; }
-.topbar .account {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.who-label { color: var(--muted); font-size: 12px; }
 .who {
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: #fff;
   flex-wrap: wrap;
+  gap: 2px;
+  min-width: 0;
 }
 .who button {
-  height: 28px;
-  padding: 0 10px;
+  height: 24px;
+  padding: 0 6px;
   border: 0;
-  border-radius: calc(var(--radius) - 2px);
+  border-radius: 4px;
   background: transparent;
-  color: var(--secondary);
+  color: var(--sidebar-muted);
   font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
 }
 .who button small {
   display: inline;
@@ -275,12 +296,36 @@ h1, h2 { margin: 0; font-weight: 600; }
   font-size: 11px;
 }
 .who button.active {
-  background: #fff;
+  background: var(--accent-soft);
   color: var(--accent);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  box-shadow: none;
 }
 .who button.active small { color: var(--accent); }
 .who.single button { cursor: default; }
+/* 账号模式只有一个登录用户：姓名、角色分两行，和参考站左下角一致 */
+.who.single button {
+  display: block;
+  height: auto;
+  padding: 0;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  text-align: left;
+}
+.who.single button small {
+  display: block;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+.who.single button.active {
+  background: transparent;
+  color: var(--ink);
+  box-shadow: none;
+}
+.who.single button.active small { color: var(--muted); }
 
 .error {
   margin: 16px 24px 0;
@@ -1584,7 +1629,12 @@ pre.doc {
     background: transparent;
   }
   .tabs em { margin-left: 6px; }
-  .sidebar-foot { display: none; }
+  .sidebar-user {
+    margin-top: 0;
+    padding: 10px 16px;
+    border-top: 1px solid var(--sidebar-line);
+  }
+  .sidebar-version { display: none; }
   .topbar {
     height: auto;
     min-height: 56px;

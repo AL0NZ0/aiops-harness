@@ -109,16 +109,20 @@
             </div>
           </div>
         </nav>
-        <div class="sidebar-foot">AIOps Harness <span class="sidebar-version" id="app-version"></span></div>
+        <div class="sidebar-user">
+          <div class="sidebar-user-meta">
+            <div id="who" class="who"></div>
+            <span class="sidebar-version" id="app-version"></span>
+          </div>
+          <button type="button" class="logout" id="logout" hidden>
+            <svg class="logout-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.2 2.5h5.6v11H6.2"/><path d="M2.6 8h7.1M7.2 5.5 9.7 8 7.2 10.5"/></svg>
+            <span>退出</span>
+          </button>
+        </div>
       </aside>
       <div class="main">
         <header class="topbar">
           <div class="crumb"><span>AIOps Harness</span><span class="crumb-sep">/</span><span id="crumb-page">总览</span></div>
-          <div class="account">
-            <span class="who-label" id="who-label">当前身份</span>
-            <div id="who" class="who"></div>
-            <button type="button" class="ghost" id="logout" hidden>退出</button>
-          </div>
         </header>
         <p id="error" class="error" hidden></p>
 
