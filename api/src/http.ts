@@ -1,10 +1,12 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { isIP } from 'node:net'
 import { createServer as createHttpsServer } from 'node:https'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import { brotliCompress, constants as zlibConstants, gzip } from 'node:zlib'
 import { parseAssetWorkbook } from './asset-io.ts'
 import { AuthError, AuthService, hashToken, toPublicUser, type ApiKeyView } from './auth.ts'
 import type { ApiKeyRecord, ApiScope, SessionRecord, UserRecord } from './auth-store.ts'
@@ -2145,10 +2147,73 @@ function notModified(req: IncomingMessage, etag: string): boolean {
   })
 }
 
+interface StaticVariant {
+  body: Buffer
+  etag: string
+}
+
+interface StaticFile {
+  mtimeMs: number
+  size: number
+  identity: StaticVariant
+  gzip?: StaticVariant
+  br?: StaticVariant
+}
+
+// 页面资源按文件 mtime+大小缓存；压缩结果只生成一次，避免每次刷新重复压 200KB 的 app.js。
+const staticCache = new Map<string, StaticFile>()
+const STATIC_CACHE_LIMIT = 24
+const gzipAsync = promisify(gzip)
+const brotliAsync = promisify(brotliCompress)
+
+/** 解析 Accept-Encoding，处理 q=0 和 *；不认识的写法按不接受处理。 */
+function acceptsEncoding(req: IncomingMessage, encoding: 'br' | 'gzip'): boolean {
+  const header = req.headers['accept-encoding']
+  if (typeof header !== 'string') return false
+  return header.split(',').some((item) => {
+    const [name, ...params] = item.trim().toLowerCase().split(';')
+    if (name !== encoding && name !== '*') return false
+    return !params.some((param) => /^q=0(?:\.0*)?$/.test(param.trim()))
+  })
+}
+
+async function staticVariant(file: StaticFile, encoding: 'br' | 'gzip'): Promise<StaticVariant> {
+  const cached = file[encoding]
+  if (cached) return cached
+  const body = encoding === 'br'
+    ? await brotliAsync(file.identity.body, {
+        params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 },
+      })
+    : await gzipAsync(file.identity.body, { level: 9 })
+  const variant = {
+    body,
+    etag: `"${createHash('sha1').update(body).digest('base64url')}-${encoding}"`,
+  }
+  file[encoding] = variant
+  return variant
+}
+
+async function readStatic(file: string): Promise<StaticFile> {
+  const info = await stat(file)
+  const cached = staticCache.get(file)
+  if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) return cached
+  const body = await readFile(file)
+  const entry: StaticFile = {
+    mtimeMs: info.mtimeMs,
+    size: info.size,
+    identity: { body, etag: etagOf(body) },
+  }
+  if (!staticCache.has(file) && staticCache.size >= STATIC_CACHE_LIMIT) {
+    const oldest = staticCache.keys().next().value
+    if (oldest) staticCache.delete(oldest)
+  }
+  staticCache.set(file, entry)
+  return entry
+}
+
 async function sendPage(res: ServerResponse, filename: string): Promise<void> {
   const file = path.resolve(WEB_ROOT, filename)
   if (!file.startsWith(`${WEB_ROOT}${path.sep}`)) throw new PlatformError('没有这个页面', 404, 'not_found')
-  const body = await readFile(file)
   const type = filename.endsWith('.css')
     ? 'text/css; charset=utf-8'
     : filename.endsWith('.js')
@@ -2156,14 +2221,31 @@ async function sendPage(res: ServerResponse, filename: string): Promise<void> {
       : filename.endsWith('.png')
         ? 'image/png'
         : 'text/html; charset=utf-8'
-  const etag = etagOf(body)
-  if (notModified(res.req, etag)) {
-    res.writeHead(304, { etag, 'cache-control': 'no-cache' })
+  const entry = await readStatic(file)
+  const compressible = filename.endsWith('.css') || filename.endsWith('.js') || filename.endsWith('.html')
+  let encoding: 'br' | 'gzip' | undefined
+  if (compressible && entry.identity.body.length >= 1_024) {
+    if (acceptsEncoding(res.req, 'br')) encoding = 'br'
+    else if (acceptsEncoding(res.req, 'gzip')) encoding = 'gzip'
+  }
+  const variant = encoding ? await staticVariant(entry, encoding) : entry.identity
+  const headers: Record<string, string> = {
+    etag: variant.etag,
+    'cache-control': 'no-cache',
+    ...(compressible ? { vary: 'Accept-Encoding' } : {}),
+  }
+  if (notModified(res.req, variant.etag)) {
+    res.writeHead(304, headers)
     res.end()
     return
   }
-  res.writeHead(200, { 'content-type': type, 'cache-control': 'no-cache', etag })
-  res.end(body)
+  res.writeHead(200, {
+    'content-type': type,
+    ...headers,
+    'content-length': String(variant.body.length),
+    ...(encoding ? { 'content-encoding': encoding } : {}),
+  })
+  res.end(variant.body)
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {

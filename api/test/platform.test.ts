@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
-import { createServer as createNodeServer, type Server } from 'node:http'
+import { createServer as createNodeServer, request as httpRequest, type Server } from 'node:http'
 import { createServer as createTcpServer, type AddressInfo } from 'node:net'
 import { createRequire } from 'node:module'
 import { test } from 'node:test'
 import type { Server as SshServer } from 'ssh2'
 import os from 'node:os'
 import path from 'node:path'
+import { brotliDecompressSync, gunzipSync } from 'node:zlib'
 import ExcelJS from 'exceljs'
 import { LocalKnowledgeProvider } from '../../extensions/knowledge/src/index.ts'
 import { createUpstreamMcpTools, type McpServerConfig } from '../../extensions/ops-tools/src/index.ts'
@@ -2038,6 +2039,41 @@ test('控制台页面提供任务、审批和知识入口', async () => {
     const loginScript = await fetch(`${ctx.base}/login.js`)
     assert.equal(loginScript.status, 200)
     assert.match(await loginScript.text(), /nextTarget/)
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('静态资源按 Accept-Encoding 压缩，ETag 按编码区分且支持 304', async () => {
+  const ctx = await boot()
+  try {
+    const raw = (headers: Record<string, string>) =>
+      new Promise<{ status: number; headers: import('node:http').IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+        const req = httpRequest(new URL('/app.js', ctx.base), { headers }, (res) => {
+          const chunks: Buffer[] = []
+          res.on('data', (chunk: Buffer) => chunks.push(chunk))
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }))
+        })
+        req.on('error', reject)
+        req.end()
+      })
+    const identity = await raw({ 'accept-encoding': 'identity' })
+    const gz = await raw({ 'accept-encoding': 'gzip' })
+    const br = await raw({ 'accept-encoding': 'br' })
+    assert.equal(identity.headers['content-encoding'], undefined)
+    assert.equal(gz.headers['content-encoding'], 'gzip')
+    assert.equal(br.headers['content-encoding'], 'br')
+    assert.equal(gz.headers.vary, 'Accept-Encoding')
+    assert.deepEqual(gunzipSync(gz.body), identity.body)
+    assert.deepEqual(brotliDecompressSync(br.body), identity.body)
+    assert.ok(gz.body.length < identity.body.length)
+    assert.ok(br.body.length < gz.body.length)
+    assert.notEqual(gz.headers.etag, identity.headers.etag)
+    const again = await raw({ 'accept-encoding': 'gzip', 'if-none-match': gz.headers.etag ?? '' })
+    assert.equal(again.status, 304)
+    // q=0 表示明确拒绝该编码，退回未压缩。
+    const refused = await raw({ 'accept-encoding': 'gzip;q=0, identity' })
+    assert.equal(refused.headers['content-encoding'], undefined)
   } finally {
     await ctx.close()
   }
