@@ -3331,16 +3331,21 @@ async function refresh(options = {}) {
   }
 }
 
+/**
+ * 当前视图所在的分组自动展开；其它分组保留用户自己展开的状态，
+ * 不再互斥收起，允许资产、能力、账号同时展开。
+ */
 function syncNavGroups(view) {
   for (const group of NAV_GROUPS) {
     const node = document.querySelector(group.selector)
     const sub = $(group.sub)
     const toggle = $(group.toggle)
     const active = group.views.includes(view)
-    if (sub) sub.hidden = !active
-    node?.classList.toggle('open', active)
+    if (active && sub) sub.hidden = false
+    const open = sub ? !sub.hidden : false
+    node?.classList.toggle('open', open)
     node?.classList.toggle('active', active)
-    toggle?.setAttribute('aria-expanded', String(active))
+    toggle?.setAttribute('aria-expanded', String(open))
   }
 }
 
@@ -3403,11 +3408,17 @@ function switchView(view) {
   return refresh({ force: true })
 }
 
-/** 保持地址栏和当前视图一致，方便分享/刷新；用 replaceState 避免污染历史记录。 */
+/**
+ * 保持地址栏和当前视图一致，方便分享/刷新；用 replaceState 避免污染历史记录。
+ * 总览保持空 hash，其它页面写成 #/<view>，刷新后由 applyHashRoute 还原。
+ */
 function syncViewHash(view) {
-  const target = view === 'approvals'
-    ? (state.approvalFocus ? `#/approvals/${encodeURIComponent(state.approvalFocus)}` : '#/approvals')
-    : ''
+  let target = ''
+  if (view === 'approvals') {
+    target = state.approvalFocus ? `#/approvals/${encodeURIComponent(state.approvalFocus)}` : '#/approvals'
+  } else if (view !== 'overview') {
+    target = `#/${view}`
+  }
   if (window.location.hash === target) return
   const next = `${window.location.pathname}${window.location.search}${target}`
   window.history.replaceState(null, '', next)
@@ -5636,7 +5647,10 @@ function approvalHashMatch() {
   return window.location.hash.match(/^#\/approvals(?:\/([^/?#]+))?$/)
 }
 
-/** IM 审批深链 #/approvals/<id>、告警结果深链 #/tasks/<id>；不匹配的 hash 忽略。 */
+/**
+ * 深链与刷新还原：IM 审批 #/approvals/<id>、告警结果 #/tasks/<id>，
+ * 其余 #/<view> 还原普通子页面（刷新不再掉回总览）；不匹配的 hash 忽略。
+ */
 async function applyHashRoute() {
   const taskMatch = window.location.hash.match(/^#\/tasks\/([^/?#]+)$/)
   if (taskMatch) {
@@ -5648,13 +5662,22 @@ async function applyHashRoute() {
     return true
   }
   const match = approvalHashMatch()
-  if (!match) return false
-  state.approvalStatus = ''
-  state.approvalPage = 1
-  state.approvalFocus = match[1] ? decodeURIComponent(match[1]) : ''
-  state.approvalScrolled = ''
-  $('#approval-list').dataset.paint = ''
-  await switchView('approvals')
+  if (match) {
+    state.approvalStatus = ''
+    state.approvalPage = 1
+    state.approvalFocus = match[1] ? decodeURIComponent(match[1]) : ''
+    state.approvalScrolled = ''
+    $('#approval-list').dataset.paint = ''
+    await switchView('approvals')
+    return true
+  }
+  const viewMatch = window.location.hash.match(/^#\/([A-Za-z0-9-]+)$/)
+  if (!viewMatch) return false
+  const view = viewMatch[1]
+  const button = document.querySelector(`[data-view="${view}"]`)
+  // 未知视图或当前账号看不到的入口（隐藏的用户管理/安全事件）不跳转。
+  if (!VIEW_LABELS[view] || !button || button.hidden) return false
+  await switchView(view)
   return true
 }
 
