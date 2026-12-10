@@ -1404,6 +1404,7 @@ details.card[open] > summary { padding-bottom: 10px; border-bottom: 1px solid va
 .pill.failed, .pill.rejected, .pill.mutate { background: var(--bad-bg); color: var(--bad); }
 .pill.read, .pill.approved { background: var(--ok-bg); color: var(--ok); }
 .pill.dsh { background: #f5e8ff; color: #722ed1; }
+.pill.web { background: #e6fffb; color: #08979c; }
 .pill.alert { background: #fff1f0; color: #cf1322; }
 .pill.incident { background: #e6f4ff; color: #0958d9; }
 .pill.mutate { background: var(--warn-bg); color: var(--warn); }

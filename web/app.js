@@ -500,14 +500,14 @@ function originLabel(origin) {
   if (origin === 'dsh') return 'DSH'
   if (origin === 'api') return 'API'
   if (origin === 'alert') return '告警'
-  return '网页'
+  return '平台'
 }
 
 function originPill(origin) {
   if (origin === 'dsh') return '<span class="pill dsh">DSH</span> '
   if (origin === 'api') return '<span class="pill dsh">API</span> '
   if (origin === 'alert') return '<span class="pill alert">告警</span> '
-  return ''
+  return '<span class="pill web">平台</span> '
 }
 
 function updateRoleHint() {
