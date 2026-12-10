@@ -118,7 +118,7 @@ export async function compose(
   // 钉钉机器人配置：AppSecret 加密落盘，文件损坏必须阻断启动。
   const dingtalkBotFile = resolvePath(process.env.AIOPS_DINGTALK_BOT_FILE ?? 'data/dingtalk-bot.json')
   const dingtalkBot = new DingTalkBotStore(docBackend('dingtalk-bot', dingtalkBotFile), secretBox)
-  await dingtalkBot.get()
+  await dingtalkBot.listConfigs()
   const assetsFile = resolvePath(optionalText(config.assetsFile) ?? 'data/assets.json')
   const assets = new AssetStore(assetsFile, undefined, secretBox, docBackend('assets', assetsFile))
   const credentialsFile = resolvePath(optionalText(config.credentialsFile) ?? 'data/credentials.json')

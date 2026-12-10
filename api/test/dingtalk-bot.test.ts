@@ -32,66 +32,115 @@ function storeAt(file: string): DingTalkBotStore {
   return new DingTalkBotStore(new FileJsonDocBackend(file), SecretBox.fromKey(KEY))
 }
 
-test('钉钉机器人配置：AppSecret 加密落盘、视图不回显，留空保持原值', async () => {
+const INPUT = {
+  name: '运维助手',
+  enabled: true,
+  appKey: 'ding-app-key',
+  appSecret: 'ding-SECRET',
+  allowedStaffIds: ['staff-1', 'staff-1', 'staff-2'],
+  actorId: 'alice',
+}
+
+test('钉钉机器人配置：名称由管理员填写，AppSecret 加密落盘且视图不回显', async () => {
   const { file, cleanup } = await tempFile()
   try {
     const store = storeAt(file)
-    const saved = await store.save({
-      enabled: true,
-      appKey: 'ding-app-key',
-      appSecret: 'ding-SECRET',
-      allowedStaffIds: ['staff-1', 'staff-1', 'staff-2'],
-      actorId: 'alice',
-    })
-    assert.equal(saved.hasAppSecret, true)
-    assert.equal('appSecret' in saved, false)
-    assert.deepEqual(saved.allowedStaffIds, ['staff-1', 'staff-2'])
+    const created = await store.create(INPUT)
+    assert.match(created.id, /^bot_[a-f0-9]{12}$/)
+    assert.equal(created.name, '运维助手')
+    assert.equal(created.hasAppSecret, true)
+    assert.equal('appSecret' in created, false)
+    assert.deepEqual(created.allowedStaffIds, ['staff-1', 'staff-2'])
     assert.equal((await stat(file)).mode & 0o777, 0o600)
     const raw = await readFile(file, 'utf8')
     assert.equal(raw.includes('ding-SECRET'), false)
     assert.match(raw, /enc:v1:/)
+    assert.match(raw, /"bots":/)
 
-    // 重新加载后仍是同一份明文（只在内存里），留空保存不会清掉已保存的 Secret。
+    // 重新加载后仍能拿到明文（只在内存里），留空保存不会清掉已保存的 Secret。
     const reopened = storeAt(file)
-    assert.equal((await reopened.get()).appSecret, 'ding-SECRET')
-    const kept = await reopened.save({ allowedStaffIds: ['staff-1'] })
+    assert.equal((await reopened.getConfig(created.id))?.appSecret, 'ding-SECRET')
+    const kept = await reopened.update(created.id, { name: '运维助手 2', allowedStaffIds: ['staff-1'] })
+    assert.equal(kept.name, '运维助手 2')
     assert.equal(kept.hasAppSecret, true)
-    assert.equal((await reopened.get()).appSecret, 'ding-SECRET')
+    assert.equal((await reopened.getConfig(created.id))?.appSecret, 'ding-SECRET')
 
     // 换 AppKey 必须带新 Secret；显式清除会同时让启用状态缺 Secret。
-    await assert.rejects(() => reopened.save({ appKey: 'another-key' }), /必须同时填写新的 AppSecret/)
-    const changed = await reopened.save({ appKey: 'another-key', appSecret: 'new-SECRET' })
+    await assert.rejects(
+      () => reopened.update(created.id, { appKey: 'another-key' }),
+      /必须同时填写新的 AppSecret/,
+    )
+    const changed = await reopened.update(created.id, { appKey: 'another-key', appSecret: 'new-SECRET' })
     assert.equal(changed.hasAppSecret, true)
-    assert.equal((await reopened.get()).appSecret, 'new-SECRET')
-    const cleared = await reopened.save({ appSecret: '', clearAppSecret: true, enabled: false })
+    assert.equal((await reopened.getConfig(created.id))?.appSecret, 'new-SECRET')
+    const cleared = await reopened.update(created.id, {
+      appSecret: '',
+      clearAppSecret: true,
+      enabled: false,
+    })
     assert.equal(cleared.hasAppSecret, false)
-    assert.equal((await reopened.get()).appSecret, '')
+    assert.equal((await reopened.getConfig(created.id))?.appSecret, '')
+
+    // 多个机器人各自保存，删除不影响其它条目。
+    const second = await reopened.create({ ...INPUT, name: '发布助手', appKey: 'ding-second-key' })
+    assert.equal((await reopened.listViews()).length, 2)
+    assert.equal(await reopened.remove(created.id), true)
+    assert.equal(await reopened.remove(created.id), false)
+    assert.deepEqual((await reopened.listViews()).map((bot) => bot.id), [second.id])
   } finally {
     await cleanup()
   }
 })
 
-test('钉钉机器人配置校验：启用缺字段、未知字段和 staffId 非法都拒绝', async () => {
+test('钉钉机器人配置校验：名称、AppKey、白名单、重复和损坏数据都拒绝', async () => {
   const { file, cleanup } = await tempFile()
   try {
     const store = storeAt(file)
+    await assert.rejects(() => store.create({ ...INPUT, name: '' }), /名称不能为空/)
+    await assert.rejects(() => store.create({ ...INPUT, name: 'x'.repeat(41) }), /最多 40 个字符/)
+    await assert.rejects(() => store.create({ ...INPUT, appKey: '' }), /必须填写 AppKey/)
+    await assert.rejects(() => store.create({ ...INPUT, appSecret: '' }), /必须填写 AppSecret/)
+    await assert.rejects(() => store.create({ ...INPUT, appKey: 'bad key!' }), /AppKey 只能包含/)
+    await assert.rejects(() => store.create({ ...INPUT, enabled: true, actorId: '' }), /必须选择任务归属账号/)
+    await assert.rejects(() => store.create({ ...INPUT, allowedStaffIds: ['bad id!'] }), /staffId 不合法/)
     await assert.rejects(
-      () => store.save({ enabled: true, appKey: 'key', appSecret: 'secret' }),
-      /必须选择任务归属账号/,
+      () => store.create({ ...INPUT, allowedStaffIds: Array.from({ length: 51 }, (_, i) => `s${i}`) }),
+      /最多 50 个/,
     )
-    await assert.rejects(
-      () => store.save({ enabled: true, appKey: 'key', actorId: 'alice' }),
-      /必须填写 AppSecret/,
-    )
-    await assert.rejects(() => store.save({ appKey: 'bad key!' }), /AppKey 只能包含/)
-    await assert.rejects(() => store.save({ allowedStaffIds: ['bad id!'] }), /staffId 不合法/)
-    await assert.rejects(() => store.save({ allowedStaffIds: Array.from({ length: 51 }, (_, i) => `s${i}`) }), /最多 50 个/)
-    await assert.rejects(() => store.save({ foo: true }), /未知字段/)
-    await assert.rejects(() => store.save({ appSecret: 'x', clearAppSecret: true }), /不能同时填写和清除/)
+    await assert.rejects(() => store.create({ ...INPUT, foo: true }), /未知字段/)
+
+    await store.create(INPUT)
+    await assert.rejects(() => store.create({ ...INPUT, name: '另一个' }), /AppKey 已被机器人「运维助手」使用/)
 
     // 配置损坏必须报错，不能静默重置。
     await writeFile(file, '{not json', 'utf8')
-    await assert.rejects(() => storeAt(file).get(), /不是合法 JSON/)
+    await assert.rejects(() => storeAt(file).listConfigs(), /不是合法 JSON/)
+  } finally {
+    await cleanup()
+  }
+})
+
+test('钉钉机器人配置：0.5.0 单机器人文档自动迁移成列表', async () => {
+  const { file, cleanup } = await tempFile()
+  try {
+    const box = SecretBox.fromKey(KEY)
+    await writeFile(file, JSON.stringify({
+      enabled: true,
+      appKey: 'legacy-key',
+      appSecret: box.encrypt('legacy-SECRET'),
+      allowedStaffIds: ['staff-1'],
+      actorId: 'alice',
+      updatedAt: '2026-12-10T00:00:00.000Z',
+    }), { mode: 0o600 })
+    const store = storeAt(file)
+    const [bot] = await store.listConfigs()
+    assert.ok(bot)
+    assert.equal(bot.name, '默认机器人')
+    assert.equal(bot.appKey, 'legacy-key')
+    assert.equal(bot.appSecret, 'legacy-SECRET')
+    const raw = await readFile(file, 'utf8')
+    assert.match(raw, /"bots":/)
+    assert.equal(raw.includes('legacy-SECRET'), false)
   } finally {
     await cleanup()
   }
@@ -142,6 +191,8 @@ function manager(options: {
 }
 
 const CONFIG = {
+  id: 'bot_0123456789ab',
+  name: '运维助手',
   enabled: true,
   appKey: 'ding-app-key',
   appSecret: 'secret',
@@ -203,11 +254,11 @@ test('钉钉消息：单用户每分钟最多 10 条，任务太长和未知命�
   assert.equal(created.length, 0)
 })
 
-test('钉钉管理器：只在主副本建立一条连接，禁用和换配置时重建', async () => {
-  const clients: Array<{ connected: boolean; disconnectCalls: number; messages: unknown[] }> = []
+test('钉钉管理器：每个机器人一条连接，改配置只重连受影响的那个', async () => {
+  const clients: Array<{ key: string; connected: boolean; disconnectCalls: number }> = []
   const { store, bot } = manager({
-    clientFactory: () => {
-      const state = { connected: false, disconnectCalls: 0, messages: [] as unknown[] }
+    clientFactory: ({ clientId }) => {
+      const state = { key: clientId, connected: false, disconnectCalls: 0 }
       clients.push(state)
       return {
         get connected() { return state.connected },
@@ -218,22 +269,26 @@ test('钉钉管理器：只在主副本建立一条连接，禁用和换配置�
       }
     },
   })
-  await store.save(CONFIG)
-  await bot.sync()
-  assert.equal(clients.length, 1)
-  // 连接状态由下一次同步从客户端读取。
-  await bot.sync()
-  assert.equal(bot.status(true).connected, true)
-  // 配置未变时重复同步不重建连接。
-  assert.equal(clients.length, 1)
-  await store.save({ allowedStaffIds: ['staff-2'] })
+  const first = await store.create(INPUT)
+  const second = await store.create({ ...INPUT, name: '发布助手', appKey: 'ding-second-key' })
   await bot.sync()
   assert.equal(clients.length, 2)
-  assert.equal(clients[0]?.disconnectCalls, 1)
-  await store.save({ enabled: false })
+  // 连接状态由下一次同步从客户端读取。
   await bot.sync()
-  assert.equal(clients[1]?.disconnectCalls, 1)
-  assert.equal(bot.status(false).running, false)
+  assert.equal(bot.status(first.id, true).connected, true)
+  assert.equal(bot.status(second.id, true).connected, true)
+
+  await store.update(second.id, { allowedStaffIds: ['staff-2'] })
+  await bot.sync()
+  assert.equal(clients.length, 3)
+  assert.equal(clients[0]?.disconnectCalls, 0)
+  assert.equal(clients[2]?.key, 'ding-second-key')
+  assert.equal(bot.status(second.id, true).running, true)
+
+  await store.update(first.id, { enabled: false })
+  await bot.sync()
+  assert.equal(clients[0]?.disconnectCalls, 1)
+  assert.equal(bot.status(first.id, false).running, false)
   await bot.stop()
 })
 
@@ -252,10 +307,10 @@ test('钉钉管理器：非主副本只报告 standby，不建立连接', async 
       }
     },
   })
-  await store.save(CONFIG)
+  const saved = await store.create(INPUT)
   await bot.sync()
   assert.equal(created, 0)
-  assert.deepEqual(bot.status(true), {
+  assert.deepEqual(bot.status(saved.id, true), {
     enabled: true,
     standby: true,
     running: false,
@@ -288,7 +343,8 @@ test('钉钉凭据探测：成功和失败都返回结果，不抛异常', async
   assert.equal(offline.ok, false)
   assert.match(offline.message, /无法连接钉钉开放平台/)
 })
-test('钉钉机器人 HTTP：只允许管理员网页会话，响应和审计都不回显 AppSecret', async () => {
+
+test('钉钉机器人 HTTP：管理员可增删改查，响应和审计都不回显 AppSecret', async () => {
   const { file, cleanup } = await tempFile()
   const password = 'correct horse battery staple'
   const authStore = new MemoryAuthStore()
@@ -328,67 +384,66 @@ test('钉钉机器人 HTTP：只允许管理员网页会话，响应和审计都
     return { cookie: cookie.split(';')[0], csrfToken: body.csrfToken }
   }
   try {
-    const anonymous = await fetch(`${base}/api/dingtalk-bot`)
+    const anonymous = await fetch(`${base}/api/dingtalk-bots`)
     assert.equal(anonymous.status, 401)
 
     const alice = await login('alice')
-    const forbidden = await fetch(`${base}/api/dingtalk-bot`, { headers: { cookie: alice.cookie } })
+    const forbidden = await fetch(`${base}/api/dingtalk-bots`, { headers: { cookie: alice.cookie } })
     assert.equal(forbidden.status, 403)
 
     const root = await login('root')
-    const empty = await fetch(`${base}/api/dingtalk-bot`, { headers: { cookie: root.cookie } })
-    assert.equal(empty.status, 200)
-    assert.deepEqual((await empty.json() as any).config, {
-      enabled: false,
-      appKey: '',
-      hasAppSecret: false,
-      allowedStaffIds: [],
-      actorId: '',
-    })
-
-    const save = async (body: Record<string, unknown>) => {
-      const response = await fetch(`${base}/api/dingtalk-bot`, {
-        method: 'POST',
+    const request = async (method: string, pathname: string, body?: Record<string, unknown>) => {
+      const response = await fetch(`${base}${pathname}`, {
+        method,
         headers: {
           cookie: root.cookie,
           'x-csrf-token': root.csrfToken,
-          'content-type': 'application/json',
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
         },
-        body: JSON.stringify(body),
+        body: body === undefined ? undefined : JSON.stringify(body),
       })
       return { status: response.status, text: await response.text() }
     }
-    const viewerDenied = await save({
-      enabled: true,
-      appKey: 'ding-app-key',
-      appSecret: 'ding-SECRET',
-      allowedStaffIds: [],
+
+    const empty = await request('GET', '/api/dingtalk-bots')
+    assert.equal(empty.status, 200)
+    assert.deepEqual(JSON.parse(empty.text), { bots: [] })
+
+    const viewerDenied = await request('POST', '/api/dingtalk-bots', {
+      ...INPUT,
       actorId: viewer.id,
     })
     assert.equal(viewerDenied.status, 400)
     assert.match(viewerDenied.text, /operator 或 admin/)
 
-    const saved = await save({
-      enabled: true,
-      appKey: 'ding-app-key',
-      appSecret: 'ding-SECRET',
-      allowedStaffIds: ['staff-1'],
-      actorId: operator.id,
-    })
-    assert.equal(saved.status, 200)
-    assert.equal(saved.text.includes('ding-SECRET'), false)
-    const view = JSON.parse(saved.text).config
-    assert.equal(view.hasAppSecret, true)
-    assert.equal('appSecret' in view, false)
+    const created = await request('POST', '/api/dingtalk-bots', { ...INPUT, actorId: operator.id })
+    assert.equal(created.status, 201)
+    assert.equal(created.text.includes('ding-SECRET'), false)
+    const bot = JSON.parse(created.text).bot
+    assert.equal(bot.name, '运维助手')
+    assert.equal(bot.hasAppSecret, true)
+    assert.equal('appSecret' in bot, false)
+    assert.equal(bot.status.enabled, true)
+
+    const updated = await request('PUT', `/api/dingtalk-bots/${bot.id}`, { name: '新名称', enabled: false })
+    assert.equal(updated.status, 200)
+    assert.equal(JSON.parse(updated.text).bot.name, '新名称')
+    assert.equal(JSON.parse(updated.text).bot.enabled, false)
+
+    const listed = await request('GET', '/api/dingtalk-bots')
+    assert.equal(listed.text.includes('ding-SECRET'), false)
+    assert.equal(JSON.parse(listed.text).bots.length, 1)
+
     // 审计只记是否配置，不记 Secret 明文。
-    const events = await authStore.listSecurityEvents(50, 0, { type: 'config.dingtalk_bot_saved' })
+    const events = await authStore.listSecurityEvents(50, 0, { type: 'config.dingtalk_bot_created' })
     assert.equal(events.length, 1)
     assert.equal(JSON.stringify(events).includes('ding-SECRET'), false)
     assert.equal(events[0]?.detail?.hasAppSecret, true)
 
-    const read = await fetch(`${base}/api/dingtalk-bot`, { headers: { cookie: root.cookie } })
-    assert.equal(read.status, 200)
-    assert.equal((await read.text()).includes('ding-SECRET'), false)
+    const removed = await request('DELETE', `/api/dingtalk-bots/${bot.id}`)
+    assert.equal(removed.status, 200)
+    const missing = await request('DELETE', `/api/dingtalk-bots/${bot.id}`)
+    assert.equal(missing.status, 404)
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
     await cleanup()

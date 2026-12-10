@@ -870,38 +870,69 @@
         <h1>钉钉机器人</h1>
         <p>用钉钉单聊创建平台任务，Stream 模式不需要公网 IP；变更仍走网页审批，聊天里不能批准</p>
       </div>
-      <form id="dingtalk-form" class="card" autocomplete="off">
+      <div class="card">
         <div class="panel-head">
           <div class="panel-title">
-            <strong>AIOps Harness 机器人</strong>
-            <span class="meta" id="dingtalk-status">未启用</span>
+            <strong>机器人</strong>
+            <span class="meta" id="dingtalk-count"></span>
+          </div>
+          <div class="card-actions">
+            <button type="button" class="ghost" id="dingtalk-refresh">刷新</button>
+            <button type="button" class="primary" id="dingtalk-new">新增机器人</button>
+          </div>
+        </div>
+        <table class="table">
+          <thead>
+            <tr>
+              <th>名称</th>
+              <th>归属账号</th>
+              <th>白名单</th>
+              <th>状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="dingtalk-table"></tbody>
+        </table>
+        <p class="hint">这里的名称只用于平台内区分多个机器人；钉钉里显示的名称和头像在钉钉开放平台的应用信息里设置。</p>
+      </div>
+      <form id="dingtalk-form" class="composer" hidden autocomplete="off">
+        <input type="hidden" name="editingId" />
+        <div class="panel-head">
+          <div class="panel-title">
+            <strong id="dingtalk-form-title">新增机器人</strong>
+            <span class="meta" id="dingtalk-status"></span>
           </div>
           <div class="card-actions">
             <button type="button" class="ghost" id="dingtalk-test">测试连接</button>
             <button type="button" class="primary" id="dingtalk-save">保存</button>
+            <button type="button" class="ghost" id="dingtalk-cancel">取消</button>
           </div>
         </div>
         <p id="dingtalk-notice" class="notice" hidden></p>
         <div class="composer-row">
           <label class="title-field">
-            AppKey
-            <input name="appKey" maxlength="128" placeholder="钉钉开放平台 → 凭证与基础信息" />
+            名称
+            <input name="name" maxlength="40" placeholder="平台内名称，例如：运维助手" />
           </label>
           <label class="title-field">
-            AppSecret
-            <input name="appSecret" type="password" autocomplete="new-password" placeholder="已保存，留空保持原值" />
+            AppKey
+            <input name="appKey" maxlength="128" placeholder="钉钉开放平台 → 凭证与基础信息" />
           </label>
         </div>
         <div class="composer-row">
           <label class="title-field">
-            允许的钉钉 staffId
-            <textarea name="allowedStaffIds" rows="3" placeholder="每行一个。留空时机器人会拒绝并回复你的 staffId，加到白名单后再保存。"></textarea>
+            AppSecret
+            <input name="appSecret" type="password" autocomplete="new-password" placeholder="已保存，留空保持原值" />
           </label>
           <label class="title-field">
             任务归属账号
             <select name="actorId" id="dingtalk-actor"></select>
           </label>
         </div>
+        <label class="title-field">
+          允许的钉钉 staffId
+          <textarea name="allowedStaffIds" rows="3" placeholder="每行一个。留空时机器人会拒绝并回复你的 staffId，加到白名单后再保存。"></textarea>
+        </label>
         <label class="checkbox-row"><input type="checkbox" name="enabled" /> 启用机器人（保存后由主副本建立 Stream 连接）</label>
         <p class="hint">AppSecret 用 AES-256-GCM 加密保存，页面和审计只显示是否已配置。机器人只处理单聊和白名单 staffId；任务通过配置账号运行平台模型循环，只读排查自动执行，变更工具仍生成审批。Stream 模式由平台主动连钉钉，不需要公网回调地址。</p>
       </form>

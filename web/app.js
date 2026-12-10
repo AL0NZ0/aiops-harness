@@ -297,9 +297,10 @@ const state = {
   alertSourceNoticeTone: '',
   alertSourceToken: '',
   alertSourcePath: '',
-  dingtalk: null,
-  dingtalkLoaded: false,
-  dingtalkFormLoaded: false,
+  dingtalkBots: [],
+  dingtalkBotsLoaded: false,
+  dingtalkEditing: '',
+  dingtalkFormOpen: false,
   dingtalkBusy: false,
   dingtalkNotice: '',
   dingtalkNoticeTone: '',
@@ -1998,30 +1999,39 @@ function dingTalkActorOptions(current) {
   return eligible
 }
 
-/**
- * 只把服务端配置填进表单：AppSecret 永不回显，留空表示保持原值。
- * 保存后显式调用一次，轮询不会覆盖正在编辑的内容。
- */
-function fillDingTalkForm(config) {
-  const form = $('#dingtalk-form')
-  if (!form) return
-  form.elements.namedItem('appKey').value = config?.appKey || ''
-  const secret = form.elements.namedItem('appSecret')
-  secret.value = ''
-  secret.placeholder = config?.hasAppSecret ? '已保存，留空保持原值' : '钉钉开放平台 → 凭证与基础信息'
-  form.elements.namedItem('allowedStaffIds').value = (config?.allowedStaffIds || []).join('\n')
-  form.elements.namedItem('enabled').checked = Boolean(config?.enabled)
-  const select = form.elements.namedItem('actorId')
-  select.innerHTML = dingTalkActorOptions(config?.actorId)
-    .map((person) => `<option value="${esc(person.id)}">${esc(person.name)}（${esc(roleLabel(person.roles || []))}）</option>`)
-    .join('')
-  if (config?.actorId) select.value = config.actorId
-  state.dingtalkFormLoaded = true
-}
-
 function renderDingTalk() {
+  const bots = state.dingtalkBots
+  const count = $('#dingtalk-count')
+  if (count) count.textContent = bots.length ? `${bots.length} 个` : ''
+  const rows = bots.length ? bots.map((bot) => {
+    const staff = bot.allowedStaffIds.length ? `${bot.allowedStaffIds.length} 人` : '未添加'
+    return `
+      <tr>
+        <td>${esc(bot.name)}<div class="meta mono">${esc(bot.appKey || '未填写 AppKey')}</div></td>
+        <td>${esc(bot.actorId ? actorName(bot.actorId) : '未设置')}</td>
+        <td class="muted">${esc(staff)}</td>
+        <td>${dingTalkStatusLabel(bot.status)}</td>
+        <td>
+          <div class="row-actions">
+            <button type="button" class="link" data-test-dingtalk-bot="${esc(bot.id)}">测试</button>
+            <button type="button" class="link" data-edit-dingtalk-bot="${esc(bot.id)}">编辑</button>
+            <button type="button" class="link danger" data-delete-dingtalk-bot="${esc(bot.id)}">删除</button>
+          </div>
+        </td>
+      </tr>
+    `
+  }).join('') : '<tr><td colspan="5" class="empty">还没有机器人。在钉钉开放平台创建企业内部应用、添加机器人能力并选择 Stream 模式，然后点「新增机器人」填入 AppKey/AppSecret。</td></tr>'
+  paint('#dingtalk-table', JSON.stringify(bots), rows)
+
+  const form = $('#dingtalk-form')
+  if (form) form.hidden = !state.dingtalkFormOpen
+  const title = $('#dingtalk-form-title')
+  if (title) title.textContent = state.dingtalkEditing ? '编辑机器人' : '新增机器人'
   const status = $('#dingtalk-status')
-  if (status) status.innerHTML = dingTalkStatusLabel(state.dingtalk?.status)
+  if (status) {
+    const bot = bots.find((item) => item.id === state.dingtalkEditing)
+    status.innerHTML = bot ? dingTalkStatusLabel(bot.status) : ''
+  }
   const notice = $('#dingtalk-notice')
   if (notice) {
     notice.hidden = !state.dingtalkNotice
@@ -2032,19 +2042,59 @@ function renderDingTalk() {
     const node = $(button)
     if (node) node.disabled = state.dingtalkBusy
   }
+  const newButton = $('#dingtalk-new')
+  if (newButton) newButton.hidden = state.dingtalkFormOpen
 }
 
-async function loadDingTalkBot(force = false) {
-  if (!isAdmin()) return
-  if (state.dingtalkLoaded && state.dingtalkFormLoaded && !force) return
+/**
+ * 编辑时只填服务端可回显的字段：AppSecret 永不回显，留空表示保持原值。
+ * 轮询只刷新列表，不覆盖正在编辑的表单。
+ */
+function openDingTalkEditor(bot) {
+  const form = $('#dingtalk-form')
+  if (!form) return
+  state.dingtalkEditing = bot?.id || ''
+  state.dingtalkFormOpen = true
+  state.dingtalkNotice = ''
+  state.dingtalkNoticeTone = ''
+  form.elements.namedItem('editingId').value = bot?.id || ''
+  form.elements.namedItem('name').value = bot?.name || ''
+  form.elements.namedItem('appKey').value = bot?.appKey || ''
+  const secret = form.elements.namedItem('appSecret')
+  secret.value = ''
+  secret.placeholder = bot?.hasAppSecret ? '已保存，留空保持原值' : '钉钉开放平台 → 凭证与基础信息'
+  form.elements.namedItem('allowedStaffIds').value = (bot?.allowedStaffIds || []).join('\n')
+  form.elements.namedItem('enabled').checked = Boolean(bot?.enabled)
+  const select = form.elements.namedItem('actorId')
+  select.innerHTML = dingTalkActorOptions(bot?.actorId)
+    .map((person) => `<option value="${esc(person.id)}">${esc(person.name)}（${esc(roleLabel(person.roles || []))}）</option>`)
+    .join('')
+  select.value = bot?.actorId || state.actorId
+  renderDingTalk()
+  form.elements.namedItem('name').focus()
+}
+
+function closeDingTalkEditor() {
+  state.dingtalkEditing = ''
+  state.dingtalkFormOpen = false
+  state.dingtalkNotice = ''
+  state.dingtalkNoticeTone = ''
+  renderDingTalk()
+}
+
+async function loadDingTalkBots() {
+  if (!isAdmin()) {
+    state.dingtalkBots = []
+    return
+  }
   try {
-    state.dingtalk = await api('GET', '/api/dingtalk-bot')
-    state.dingtalkLoaded = true
-    if (!state.dingtalkFormLoaded) fillDingTalkForm(state.dingtalk.config)
+    state.dingtalkBots = (await api('GET', '/api/dingtalk-bots')).bots || []
+    state.dingtalkBotsLoaded = true
   } catch (error) {
-    state.dingtalk = null
-    state.dingtalkNotice = error.message
-    state.dingtalkNoticeTone = 'error'
+    if (!state.dingtalkBotsLoaded) {
+      state.dingtalkBots = []
+      toast(error.message, 'error', { id: 'dingtalk-list' })
+    }
   }
 }
 
@@ -3363,7 +3413,7 @@ async function refresh(options = {}) {
       state.alertSources = (await api('GET', '/api/alert-sources')).sources || []
       state.alertSourcesLoaded = true
     }
-    if (state.view === 'dingtalk' && isAdmin()) await loadDingTalkBot(force)
+    if (state.view === 'dingtalk' && isAdmin()) await loadDingTalkBots()
     if (state.view === 'mcp') {
       try {
         const result = await api('GET', '/api/mcp-servers')
@@ -3447,8 +3497,9 @@ function clearTransientFeedback() {
   state.alertSourceNoticeTone = ''
   state.dingtalkNotice = ''
   state.dingtalkNoticeTone = ''
-  state.dingtalkLoaded = false
-  state.dingtalkFormLoaded = false
+  state.dingtalkBotsLoaded = false
+  state.dingtalkEditing = ''
+  state.dingtalkFormOpen = false
   paintKeyTokens()
   for (const selector of ['#alert-token', '#known-hosts-notice']) {
     const node = $(selector)
@@ -5328,11 +5379,22 @@ $('#dingtalk-form')?.addEventListener('submit', (event) => {
   $('#dingtalk-save')?.click()
 })
 
+$('#dingtalk-new')?.addEventListener('click', () => openDingTalkEditor(null))
+
+$('#dingtalk-cancel')?.addEventListener('click', () => closeDingTalkEditor())
+
+$('#dingtalk-refresh')?.addEventListener('click', async () => {
+  await loadDingTalkBots()
+  renderDingTalk()
+  toast('机器人列表已刷新。', 'ok', { id: 'dingtalk-list' })
+})
+
 $('#dingtalk-save')?.addEventListener('click', async () => {
   const form = $('#dingtalk-form')
   if (!form || state.dingtalkBusy) return
   state.dingtalkBusy = true
   const payload = {
+    name: form.elements.namedItem('name').value.trim(),
     enabled: form.elements.namedItem('enabled').checked,
     appKey: form.elements.namedItem('appKey').value.trim(),
     allowedStaffIds: form.elements.namedItem('allowedStaffIds').value
@@ -5343,16 +5405,18 @@ $('#dingtalk-save')?.addEventListener('click', async () => {
   const appSecret = form.elements.namedItem('appSecret').value.trim()
   if (appSecret) payload.appSecret = appSecret
   renderDingTalk()
+  const editingId = state.dingtalkEditing
   try {
-    const result = await api('POST', '/api/dingtalk-bot', payload)
-    state.dingtalk = result
-    state.dingtalkLoaded = true
-    state.dingtalkFormLoaded = false
-    fillDingTalkForm(result.config)
-    state.dingtalkNotice = result.config.enabled
-      ? '配置已保存，主副本正在建立 Stream 连接；状态会在几秒内刷新。'
-      : '配置已保存，机器人处于停用状态。'
-    state.dingtalkNoticeTone = 'ok'
+    const result = editingId
+      ? await api('PUT', `/api/dingtalk-bots/${encodeURIComponent(editingId)}`, payload)
+      : await api('POST', '/api/dingtalk-bots', payload)
+    state.dingtalkFormOpen = false
+    state.dingtalkEditing = ''
+    state.dingtalkNotice = ''
+    toast(result.bot?.enabled
+      ? '机器人已保存，主副本正在建立 Stream 连接；状态会在几秒内刷新。'
+      : '机器人已保存，当前处于停用状态。', 'ok', { id: 'dingtalk-list' })
+    await loadDingTalkBots()
   } catch (error) {
     state.dingtalkNotice = error.message
     state.dingtalkNoticeTone = 'error'
@@ -5369,11 +5433,12 @@ $('#dingtalk-test')?.addEventListener('click', async () => {
   renderDingTalk()
   try {
     const body = {}
+    if (state.dingtalkEditing) body.id = state.dingtalkEditing
     const appKey = form.elements.namedItem('appKey').value.trim()
     const appSecret = form.elements.namedItem('appSecret').value.trim()
     if (appKey) body.appKey = appKey
     if (appSecret) body.appSecret = appSecret
-    const { result } = await api('POST', '/api/dingtalk-bot/test', body)
+    const { result } = await api('POST', '/api/dingtalk-bots/test', body)
     state.dingtalkNotice = result.ok
       ? `钉钉凭据校验通过（${result.latencyMs} ms），可以保存启用。`
       : `钉钉凭据校验失败：${result.message}`
@@ -5385,6 +5450,46 @@ $('#dingtalk-test')?.addEventListener('click', async () => {
     state.dingtalkBusy = false
     renderDingTalk()
   }
+})
+
+document.addEventListener('click', async (event) => {
+  const edit = event.target.closest('[data-edit-dingtalk-bot]')
+  if (edit) {
+    const bot = state.dingtalkBots.find((item) => item.id === edit.dataset.editDingtalkBot)
+    if (bot) openDingTalkEditor(bot)
+    return
+  }
+  const test = event.target.closest('[data-test-dingtalk-bot]')
+  if (test) {
+    const bot = state.dingtalkBots.find((item) => item.id === test.dataset.testDingtalkBot)
+    if (!bot) return
+    test.disabled = true
+    try {
+      const { result } = await api('POST', '/api/dingtalk-bots/test', { id: bot.id })
+      toast(result.ok
+        ? `「${bot.name}」凭据校验通过（${result.latencyMs} ms）。`
+        : `「${bot.name}」凭据校验失败：${result.message}`, result.ok ? 'ok' : 'error', { id: 'dingtalk-test' })
+    } catch (error) {
+      toast(error.message, 'error', { id: 'dingtalk-test' })
+    } finally {
+      test.disabled = false
+    }
+    return
+  }
+  const remove = event.target.closest('[data-delete-dingtalk-bot]')
+  if (!remove) return
+  const bot = state.dingtalkBots.find((item) => item.id === remove.dataset.deleteDingtalkBot)
+  if (!bot) return
+  if (!window.confirm(`删除机器人「${bot.name}」？删除后平台会立即断开它的 Stream 连接。`)) return
+  try {
+    await api('DELETE', `/api/dingtalk-bots/${encodeURIComponent(bot.id)}`)
+    if (state.dingtalkEditing === bot.id) closeDingTalkEditor()
+    toast('机器人已删除。', 'ok', { id: 'dingtalk-list' })
+    await loadDingTalkBots()
+  } catch (error) {
+    toast(error.message, 'error', { id: 'dingtalk-list' })
+  }
+  renderDingTalk()
 })
 
 $('#logout')?.addEventListener('click', async () => {

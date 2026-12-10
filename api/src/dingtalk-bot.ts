@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { DWClient, TOPIC_ROBOT, type DWClientDownStream } from 'dingtalk-stream'
 import type { JsonDocBackend } from './json-doc.ts'
 import { log } from './log.ts'
@@ -8,13 +8,16 @@ import type { Task, TaskStatus } from './types.ts'
 
 /**
  * 钉钉单聊机器人：Stream 模式主动连钉钉，不需要公网回调地址。
- * 只允许白名单 staffId 单聊创建平台任务；审批和写操作仍走网页，聊天里不能批准。
+ * 机器人名称、AppKey/AppSecret 都由管理员在页面填写，平台不预设品牌或名称；
+ * 只允许白名单 staffId 单聊创建平台任务，审批和写操作仍走网页。
  * AppSecret 用 secret-box 加密落盘，任何接口、审计和日志都不回显。
  */
 
 const ENCRYPTED_PREFIX = 'enc:v1:'
 const STAFF_ID = /^[A-Za-z0-9@._:-]{1,128}$/
 const APP_KEY = /^[A-Za-z0-9_-]{1,128}$/
+const BOT_ID = /^bot_[a-f0-9]{12}$/
+const NAME_MAX = 40
 const STATUS_LABELS: Record<TaskStatus, string> = {
   queued: '排队',
   running: '执行中',
@@ -25,6 +28,8 @@ const STATUS_LABELS: Record<TaskStatus, string> = {
 }
 
 export interface DingTalkBotConfig {
+  id: string
+  name: string
   enabled: boolean
   appKey: string
   appSecret: string
@@ -34,6 +39,8 @@ export interface DingTalkBotConfig {
 }
 
 export interface DingTalkBotView {
+  id: string
+  name: string
   enabled: boolean
   appKey: string
   hasAppSecret: boolean
@@ -61,17 +68,9 @@ export interface DingTalkProbeResult {
 
 export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>
 
-const EMPTY_CONFIG: DingTalkBotConfig = {
-  enabled: false,
-  appKey: '',
-  appSecret: '',
-  allowedStaffIds: [],
-  actorId: '',
-}
-
-const KEY_SET = new Set(['enabled', 'appKey', 'appSecret', 'allowedStaffIds', 'actorId', 'clearAppSecret'])
-// updatedAt 由服务端写入，读回时必须接受；写入接口不接受客户端指定。
-const STORED_KEYS = new Set([...KEY_SET, 'updatedAt'])
+const INPUT_KEYS = new Set(['name', 'enabled', 'appKey', 'appSecret', 'allowedStaffIds', 'actorId', 'clearAppSecret'])
+// id/updatedAt 由服务端写入，读回时必须接受；写入接口不接受客户端指定。
+const STORED_KEYS = new Set([...INPUT_KEYS, 'id', 'updatedAt'])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -80,6 +79,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function text(value: unknown, label: string): string {
   if (typeof value !== 'string') throw new Error(`${label} 必须是字符串`)
   return value.trim()
+}
+
+function normalizeName(value: unknown): string {
+  const name = text(value, '名称')
+  if (!name) throw new Error('名称不能为空')
+  if (name.length > NAME_MAX) throw new Error(`名称最多 ${NAME_MAX} 个字符`)
+  if (/[\u0000-\u001f\u007f]/.test(name)) throw new Error('名称不能包含控制字符')
+  return name
 }
 
 function normalizeStaffIds(value: unknown): string[] {
@@ -97,8 +104,14 @@ function normalizeStaffIds(value: unknown): string[] {
   return [...seen]
 }
 
+function newBotId(): string {
+  return `bot_${randomBytes(6).toString('hex')}`
+}
+
 function toView(config: DingTalkBotConfig): DingTalkBotView {
   return {
+    id: config.id,
+    name: config.name,
     enabled: config.enabled,
     appKey: config.appKey,
     hasAppSecret: Boolean(config.appSecret),
@@ -108,13 +121,12 @@ function toView(config: DingTalkBotConfig): DingTalkBotView {
   }
 }
 
-export function defaultDingTalkBotView(): DingTalkBotView {
-  return toView(EMPTY_CONFIG)
-}
-
-/** 配置文档：MySQL documents 表（无数据库时 data/dingtalk-bot.json，0600）。 */
+/**
+ * 配置文档：MySQL documents 表（无数据库时 data/dingtalk-bot.json，0600）。
+ * 文档结构为 `{ bots: [...] }`；旧版单机器人对象在读取时自动迁移。
+ */
 export class DingTalkBotStore {
-  private config: DingTalkBotConfig | undefined
+  private bots: DingTalkBotConfig[] | undefined
   private version = 0
   private revision = 0
   private loadPromise: Promise<void> | undefined
@@ -125,61 +137,145 @@ export class DingTalkBotStore {
     private readonly codec: SecretCodec = plaintextCodec,
   ) {}
 
-  async view(): Promise<DingTalkBotView> {
-    return toView(await this.get())
+  async listViews(): Promise<DingTalkBotView[]> {
+    return (await this.listConfigs()).map(toView)
   }
 
   /** 内部使用：包含解密后的 AppSecret，禁止直接返回 HTTP 层。 */
-  async get(): Promise<DingTalkBotConfig> {
+  async listConfigs(): Promise<DingTalkBotConfig[]> {
     await this.load()
-    return clone(this.config!)
+    return this.bots!.map(clone)
   }
 
-  async save(input: unknown): Promise<DingTalkBotView> {
+  async getConfig(id: string): Promise<DingTalkBotConfig | undefined> {
+    await this.load()
+    const found = this.bots!.find((bot) => bot.id === id)
+    return found ? clone(found) : undefined
+  }
+
+  async getView(id: string): Promise<DingTalkBotView | undefined> {
+    const config = await this.getConfig(id)
+    return config ? toView(config) : undefined
+  }
+
+  async create(input: unknown): Promise<DingTalkBotView> {
     return this.enqueue(async () => {
       await this.load()
-      if (!isRecord(input)) throw new Error('配置必须是对象')
-      for (const key of Object.keys(input)) {
-        if (!KEY_SET.has(key)) throw new Error(`配置包含未知字段 ${key}`)
+      const body = this.validateInput(input, 'create')
+      const bots = this.bots!
+      const appKey = body.appKey!
+      if (bots.some((bot) => bot.appKey === appKey)) {
+        throw new Error(`AppKey 已被机器人「${bots.find((bot) => bot.appKey === appKey)!.name}」使用`)
       }
-      const existing = this.config!
-      const enabled = input.enabled === undefined ? existing.enabled : input.enabled
-      if (typeof enabled !== 'boolean') throw new Error('enabled 必须是布尔值')
-      const appKey = input.appKey === undefined ? existing.appKey : text(input.appKey, 'appKey')
-      if (appKey && !APP_KEY.test(appKey)) throw new Error('AppKey 只能包含字母、数字、- 和 _')
-      const clearSecret = input.clearAppSecret === true
-      const rawSecret = input.appSecret === undefined ? '' : text(input.appSecret, 'appSecret')
+      const bot: DingTalkBotConfig = {
+        id: newBotId(),
+        name: body.name!,
+        enabled: body.enabled ?? false,
+        appKey,
+        appSecret: body.appSecret!,
+        allowedStaffIds: body.allowedStaffIds ?? [],
+        actorId: body.actorId ?? '',
+        updatedAt: new Date().toISOString(),
+      }
+      this.assertEnabled(bot)
+      bots.push(bot)
+      this.revision += 1
+      await this.persist()
+      return toView(bot)
+    })
+  }
+
+  async update(id: string, input: unknown): Promise<DingTalkBotView> {
+    return this.enqueue(async () => {
+      await this.load()
+      const bots = this.bots!
+      const index = bots.findIndex((bot) => bot.id === id)
+      if (index < 0) throw new Error('机器人不存在')
+      const existing = bots[index]!
+      const body = this.validateInput(input, 'update')
+      const appKey = body.appKey ?? existing.appKey
+      const owner = bots.find((bot) => bot.id !== id && bot.appKey === appKey)
+      if (owner) throw new Error(`AppKey 已被机器人「${owner.name}」使用`)
+      const rawSecret = body.appSecret ?? ''
       const keyChanged = appKey !== existing.appKey
-      if (clearSecret && rawSecret) throw new Error('不能同时填写和清除 AppSecret')
+      if (body.clearAppSecret && rawSecret) throw new Error('不能同时填写和清除 AppSecret')
       let appSecret = existing.appSecret
-      if (clearSecret) appSecret = ''
+      if (body.clearAppSecret) appSecret = ''
       else if (rawSecret) appSecret = rawSecret
       else if (keyChanged) appSecret = ''
       if (keyChanged && existing.appKey && !rawSecret) {
         throw new Error('更换 AppKey 必须同时填写新的 AppSecret')
       }
-      const allowedStaffIds = input.allowedStaffIds === undefined
-        ? existing.allowedStaffIds
-        : normalizeStaffIds(input.allowedStaffIds)
-      const actorId = input.actorId === undefined ? existing.actorId : text(input.actorId, 'actorId')
-      if (enabled) {
-        if (!appKey) throw new Error('启用前必须填写 AppKey')
-        if (!appSecret) throw new Error('启用前必须填写 AppSecret')
-        if (!actorId) throw new Error('启用前必须选择任务归属账号')
-      }
       const next: DingTalkBotConfig = {
-        enabled,
+        ...existing,
+        name: body.name ?? existing.name,
+        enabled: body.enabled ?? existing.enabled,
         appKey,
         appSecret,
-        allowedStaffIds,
-        actorId,
+        allowedStaffIds: body.allowedStaffIds ?? existing.allowedStaffIds,
+        actorId: body.actorId ?? existing.actorId,
         updatedAt: new Date().toISOString(),
       }
+      this.assertEnabled(next)
+      bots[index] = next
       this.revision += 1
-      this.config = next
       await this.persist()
       return toView(next)
     })
+  }
+
+  async remove(id: string): Promise<boolean> {
+    return this.enqueue(async () => {
+      await this.load()
+      const bots = this.bots!
+      const index = bots.findIndex((bot) => bot.id === id)
+      if (index < 0) return false
+      bots.splice(index, 1)
+      this.revision += 1
+      await this.persist()
+      return true
+    })
+  }
+
+  private validateInput(input: unknown, mode: 'create' | 'update'): Partial<DingTalkBotConfig> & { clearAppSecret?: boolean } {
+    if (!isRecord(input)) throw new Error('配置必须是对象')
+    for (const key of Object.keys(input)) {
+      if (!INPUT_KEYS.has(key)) throw new Error(`配置包含未知字段 ${key}`)
+    }
+    const body: Partial<DingTalkBotConfig> & { clearAppSecret?: boolean } = {}
+    if (input.name !== undefined) body.name = normalizeName(input.name)
+    if (input.enabled !== undefined) {
+      if (typeof input.enabled !== 'boolean') throw new Error('enabled 必须是布尔值')
+      body.enabled = input.enabled
+    }
+    if (input.appKey !== undefined) {
+      const appKey = text(input.appKey, 'appKey')
+      if (appKey && !APP_KEY.test(appKey)) throw new Error('AppKey 只能包含字母、数字、- 和 _')
+      body.appKey = appKey
+    }
+    if (input.appSecret !== undefined) body.appSecret = text(input.appSecret, 'appSecret')
+    if (input.clearAppSecret !== undefined) {
+      if (typeof input.clearAppSecret !== 'boolean') throw new Error('clearAppSecret 必须是布尔值')
+      body.clearAppSecret = input.clearAppSecret
+    }
+    if (input.allowedStaffIds !== undefined) body.allowedStaffIds = normalizeStaffIds(input.allowedStaffIds)
+    if (input.actorId !== undefined) body.actorId = text(input.actorId, 'actorId')
+    if (mode === 'create') {
+      if (!body.name) throw new Error('名称不能为空')
+      if (!body.appKey) throw new Error('必须填写 AppKey')
+      if (!body.appSecret) throw new Error('必须填写 AppSecret')
+      if (body.clearAppSecret) throw new Error('新建机器人不能清除 AppSecret')
+    } else if (body.clearAppSecret && body.appSecret) {
+      throw new Error('不能同时填写和清除 AppSecret')
+    }
+    return body
+  }
+
+  private assertEnabled(bot: DingTalkBotConfig): void {
+    if (!bot.enabled) return
+    if (!bot.appKey) throw new Error('启用前必须填写 AppKey')
+    if (!bot.appSecret) throw new Error('启用前必须填写 AppSecret')
+    if (!bot.actorId) throw new Error('启用前必须选择任务归属账号')
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -192,7 +288,7 @@ export class DingTalkBotStore {
   }
 
   private async load(): Promise<void> {
-    if (this.config === undefined) {
+    if (this.bots === undefined) {
       this.loadPromise ??= this.loadRecords()
       this.loadPromise.catch(() => {
         this.loadPromise = undefined
@@ -208,7 +304,7 @@ export class DingTalkBotStore {
     const doc = await this.backend.read()
     if (this.version !== before || this.revision !== revision) return
     const parsed = this.parse(doc.body)
-    this.config = parsed.config
+    this.bots = parsed.bots
     this.version = doc.version
     if (parsed.needsMigration) await this.persist()
   }
@@ -217,12 +313,12 @@ export class DingTalkBotStore {
     const doc = await this.backend.read()
     this.version = doc.version
     const parsed = this.parse(doc.body)
-    this.config = parsed.config
+    this.bots = parsed.bots
     if (parsed.needsMigration) await this.persist()
   }
 
-  private parse(raw: string | null): { config: DingTalkBotConfig; needsMigration: boolean } {
-    if (raw === null) return { config: clone(EMPTY_CONFIG), needsMigration: false }
+  private parse(raw: string | null): { bots: DingTalkBotConfig[]; needsMigration: boolean } {
+    if (raw === null) return { bots: [], needsMigration: false }
     let parsed: unknown
     try {
       parsed = JSON.parse(raw)
@@ -230,9 +326,39 @@ export class DingTalkBotStore {
       throw new Error(`dingtalk-bot 配置不是合法 JSON：${(error as Error).message}`)
     }
     if (!isRecord(parsed)) throw new Error('dingtalk-bot 配置必须是对象')
+    // 0.5.0 的单机器人文档：迁移成列表，名称用通用占位，不在代码里预设品牌。
+    if (!('bots' in parsed)) {
+      return { bots: [this.parseBot(parsed, newBotId(), true)], needsMigration: true }
+    }
+    for (const key of Object.keys(parsed)) {
+      if (key !== 'bots') throw new Error(`dingtalk-bot 配置包含未知字段 ${key}`)
+    }
+    if (!Array.isArray(parsed.bots)) throw new Error('dingtalk-bot.bots 必须是数组')
+    const ids = new Set<string>()
+    const appKeys = new Set<string>()
+    const bots = parsed.bots.map((item, index) => {
+      if (!isRecord(item)) throw new Error(`dingtalk-bot.bots[${index}] 必须是对象`)
+      const id = item.id === undefined ? newBotId() : text(item.id, `dingtalk-bot.bots[${index}].id`)
+      if (!BOT_ID.test(id)) throw new Error(`dingtalk-bot.bots[${index}].id 不合法`)
+      if (ids.has(id)) throw new Error(`dingtalk-bot 机器人 id 重复：${id}`)
+      ids.add(id)
+      const bot = this.parseBot(item, id, false)
+      if (bot.appKey) {
+        if (appKeys.has(bot.appKey)) throw new Error(`dingtalk-bot AppKey 重复：${bot.appKey}`)
+        appKeys.add(bot.appKey)
+      }
+      return bot
+    })
+    return { bots, needsMigration: false }
+  }
+
+  private parseBot(parsed: Record<string, unknown>, id: string, legacy: boolean): DingTalkBotConfig {
     for (const key of Object.keys(parsed)) {
       if (!STORED_KEYS.has(key)) throw new Error(`dingtalk-bot 配置包含未知字段 ${key}`)
     }
+    const name = legacy
+      ? (parsed.name === undefined ? '默认机器人' : normalizeName(parsed.name))
+      : normalizeName(parsed.name)
     let enabled = false
     if (parsed.enabled !== undefined) {
       if (typeof parsed.enabled !== 'boolean') throw new Error('dingtalk-bot.enabled 必须是布尔值')
@@ -241,33 +367,39 @@ export class DingTalkBotStore {
     const appKey = parsed.appKey === undefined ? '' : text(parsed.appKey, 'dingtalk-bot.appKey')
     if (appKey && !APP_KEY.test(appKey)) throw new Error('dingtalk-bot.appKey 不合法')
     let appSecret = parsed.appSecret === undefined ? '' : text(parsed.appSecret, 'dingtalk-bot.appSecret')
-    let needsMigration = false
     if (appSecret) {
-      if (!appSecret.startsWith(ENCRYPTED_PREFIX)) needsMigration = true
-      try {
-        appSecret = this.codec.decrypt(appSecret)
-      } catch (error) {
-        throw new Error(`dingtalk-bot.appSecret 解密失败：${(error as Error).message}`)
+      if (appSecret.startsWith(ENCRYPTED_PREFIX)) {
+        try {
+          appSecret = this.codec.decrypt(appSecret)
+        } catch (error) {
+          throw new Error(`dingtalk-bot.appSecret 解密失败：${(error as Error).message}`)
+        }
       }
     }
     const allowedStaffIds = normalizeStaffIds(parsed.allowedStaffIds)
     const actorId = parsed.actorId === undefined ? '' : text(parsed.actorId, 'dingtalk-bot.actorId')
     const updatedAt = parsed.updatedAt === undefined ? undefined : text(parsed.updatedAt, 'dingtalk-bot.updatedAt')
-    if (enabled && (!appKey || !appSecret || !actorId)) {
-      throw new Error('dingtalk-bot 已启用但缺少 AppKey、AppSecret 或任务归属账号')
+    const bot: DingTalkBotConfig = {
+      id,
+      name,
+      enabled,
+      appKey,
+      appSecret,
+      allowedStaffIds,
+      actorId,
+      ...(updatedAt ? { updatedAt } : {}),
     }
-    return {
-      config: { enabled, appKey, appSecret, allowedStaffIds, actorId, ...(updatedAt ? { updatedAt } : {}) },
-      needsMigration,
-    }
+    this.assertEnabled(bot)
+    return bot
   }
 
   private async persist(): Promise<void> {
-    const config = this.config!
     const body = JSON.stringify(
       {
-        ...config,
-        ...(config.appSecret ? { appSecret: this.codec.encrypt(config.appSecret) } : {}),
+        bots: this.bots!.map((bot) => ({
+          ...bot,
+          appSecret: bot.appSecret ? this.codec.encrypt(bot.appSecret) : '',
+        })),
       },
       null,
       2,
@@ -317,21 +449,24 @@ const HELP = [
   '只读排查自动执行；变更会生成审批，请到平台网页处理，聊天里不能批准。',
 ].join('\n')
 
+interface BotRuntime {
+  client: DingTalkClientLike
+  signature: string
+  generation: number
+  connectTimer?: ReturnType<typeof setTimeout>
+}
+
 /**
- * 只维持一条 Stream 连接，且只在主副本运行，避免多副本重复消费同一条消息。
- * 配置变化由 sync() 比较签名后重启连接。
+ * 每个启用的机器人维持一条 Stream 连接，且只在主副本运行，避免多副本重复消费。
+ * 配置变化由 sync() 比较每个机器人的签名后单独重连，互不影响。
  */
 export class DingTalkBotManager {
-  private client: DingTalkClientLike | undefined
-  private signature = ''
-  private generation = 0
-  private running = false
-  private connected = false
-  private standby = false
-  private error: string | undefined
-  private startedAt: string | undefined
-  private lastMessageAt: string | undefined
-  private connectTimer: ReturnType<typeof setTimeout> | undefined
+  private readonly runtimes = new Map<string, BotRuntime>()
+  private readonly generations = new Map<string, number>()
+  private readonly errors = new Map<string, string>()
+  private readonly startedAt = new Map<string, string>()
+  private readonly lastMessageAt = new Map<string, string>()
+  private loadError: string | undefined
   private readonly seen = new Map<string, number>()
   private readonly rates = new Map<string, number[]>()
   private tail: Promise<unknown> = Promise.resolve()
@@ -343,7 +478,7 @@ export class DingTalkBotManager {
     this.now = options.now ?? Date.now
   }
 
-  /** 读取共享配置并保证只有主副本持有一条连接；可重复调用。 */
+  /** 读取共享配置并保证每个启用的机器人只有主副本持有一条连接；可重复调用。 */
   sync(): Promise<void> {
     const next = this.tail.then(() => this.doSync(), () => this.doSync())
     this.tail = next.then(
@@ -353,20 +488,24 @@ export class DingTalkBotManager {
     return next
   }
 
-  status(enabled: boolean): DingTalkBotStatus {
+  status(id: string, enabled: boolean): DingTalkBotStatus {
+    const runtime = this.runtimes.get(id)
+    const error = this.errors.get(id) ?? (enabled ? this.loadError : undefined)
+    const startedAt = this.startedAt.get(id)
+    const lastMessageAt = this.lastMessageAt.get(id)
     return {
       enabled,
       standby: enabled && !this.options.isLeader(),
-      running: this.running,
-      connected: this.connected,
-      ...(this.error ? { error: this.error } : {}),
-      ...(this.startedAt ? { startedAt: this.startedAt } : {}),
-      ...(this.lastMessageAt ? { lastMessageAt: this.lastMessageAt } : {}),
+      running: Boolean(runtime),
+      connected: runtime?.client.connected ?? false,
+      ...(error ? { error } : {}),
+      ...(startedAt ? { startedAt } : {}),
+      ...(lastMessageAt ? { lastMessageAt } : {}),
     }
   }
 
   async stop(): Promise<void> {
-    this.stopClient()
+    for (const id of [...this.runtimes.keys()]) this.stopClient(id)
     await this.tail.catch(() => undefined)
   }
 
@@ -385,7 +524,7 @@ export class DingTalkBotManager {
     if (!config.allowedStaffIds.includes(staffId)) {
       return `你还没有访问权限。\n你的 staffId：${staffId}\n请把这一行发给平台管理员加入白名单。`
     }
-    if (!this.allowRate(staffId)) return '操作太频繁，请稍后再试。'
+    if (!this.allowRate(`${config.id}:${staffId}`)) return '操作太频繁，请稍后再试。'
     const raw = typeof message.text?.content === 'string' ? message.text.content.trim() : ''
     if (!raw) return HELP
     if (/^(?:\/help|help|帮助|\?|？)$/i.test(raw)) return HELP
@@ -402,8 +541,8 @@ export class DingTalkBotManager {
     } catch (error) {
       return `任务创建失败：${errorMessage(error)}`
     }
-    this.lastMessageAt = new Date(this.now()).toISOString()
-    log.info('dingtalk task created', { appKey: mask(config.appKey), staffId, taskId: task.id })
+    this.lastMessageAt.set(config.id, new Date(this.now()).toISOString())
+    log.info('dingtalk task created', { bot: config.id, appKey: mask(config.appKey), staffId, taskId: task.id })
     return [
       `任务已创建：${task.id}`,
       `状态：${STATUS_LABELS[task.status] ?? task.status}`,
@@ -429,103 +568,107 @@ export class DingTalkBotManager {
     } else if (task.status === 'succeeded' && task.result) {
       lines.push(`结果：\n${truncate(task.result, 1200)}`)
     } else if (task.status === 'failed' && task.error) {
-      lines.push(`错误：${truncate(task.error, 800)}`)
+      lines.push(`错误：\n${truncate(task.error, 800)}`)
     }
     return lines.join('\n')
   }
 
-  private allowRate(staffId: string): boolean {
+  private allowRate(key: string): boolean {
     const now = this.now()
     const windowStart = now - 60_000
-    const list = (this.rates.get(staffId) ?? []).filter((at) => at > windowStart)
+    const list = (this.rates.get(key) ?? []).filter((at) => at > windowStart)
     if (list.length >= 10) {
-      this.rates.set(staffId, list)
+      this.rates.set(key, list)
       return false
     }
     list.push(now)
-    this.rates.set(staffId, list)
+    this.rates.set(key, list)
     if (this.rates.size > 200) {
-      for (const [key, times] of this.rates) {
-        if (times.every((at) => at <= windowStart)) this.rates.delete(key)
+      for (const [rateKey, times] of this.rates) {
+        if (times.every((at) => at <= windowStart)) this.rates.delete(rateKey)
       }
     }
     return true
   }
 
   private async doSync(): Promise<void> {
-    let config: DingTalkBotConfig
+    let bots: DingTalkBotConfig[]
     try {
-      config = await this.options.store.get()
+      bots = await this.options.store.listConfigs()
+      this.loadError = undefined
     } catch (error) {
-      this.error = `读取钉钉机器人配置失败：${errorMessage(error)}`
+      this.loadError = `读取钉钉机器人配置失败：${errorMessage(error)}`
       log.warn('读取钉钉机器人配置失败', { error })
       return
     }
     const leader = this.options.isLeader()
-    this.standby = config.enabled && !leader
-    if (!leader || !config.enabled) {
-      this.stopClient()
-      return
+    const alive = new Set<string>()
+    for (const bot of bots) {
+      if (!bot.enabled || !leader) {
+        this.stopClient(bot.id)
+        continue
+      }
+      alive.add(bot.id)
+      const signature = createHash('sha256')
+        .update(JSON.stringify([bot.appKey, bot.appSecret, bot.allowedStaffIds, bot.actorId]))
+        .digest('hex')
+      const runtime = this.runtimes.get(bot.id)
+      if (runtime && runtime.signature === signature) {
+        if (runtime.client.connected) this.errors.delete(bot.id)
+        continue
+      }
+      this.stopClient(bot.id)
+      this.start(bot, signature)
     }
-    const signature = createHash('sha256')
-      .update(JSON.stringify([config.appKey, config.appSecret, config.allowedStaffIds, config.actorId]))
-      .digest('hex')
-    if (this.client && this.signature === signature) {
-      this.connected = this.client.connected
-      if (this.connected) this.error = undefined
-      return
+    for (const id of [...this.runtimes.keys()]) {
+      if (!alive.has(id)) this.stopClient(id)
     }
-    this.stopClient()
-    this.start(config, signature)
   }
 
-  private start(config: DingTalkBotConfig, signature: string): void {
-    const generation = ++this.generation
-    this.signature = signature
-    this.running = true
-    this.connected = false
-    this.error = undefined
-    this.startedAt = new Date(this.now()).toISOString()
+  private start(bot: DingTalkBotConfig, signature: string): void {
+    const generation = (this.generations.get(bot.id) ?? 0) + 1
+    this.generations.set(bot.id, generation)
+    this.errors.delete(bot.id)
     let client: DingTalkClientLike
     try {
       client = (this.options.clientFactory ?? defaultClientFactory)({
-        clientId: config.appKey,
-        clientSecret: config.appSecret,
+        clientId: bot.appKey,
+        clientSecret: bot.appSecret,
       })
     } catch (error) {
-      this.running = false
-      this.error = `创建钉钉连接失败：${errorMessage(error)}`
-      log.error('创建钉钉连接失败', { error })
+      this.errors.set(bot.id, `创建钉钉连接失败：${errorMessage(error)}`)
+      log.error('创建钉钉连接失败', { bot: bot.id, error })
       return
     }
-    this.client = client
+    const runtime: BotRuntime = { client, signature, generation }
+    this.runtimes.set(bot.id, runtime)
+    this.startedAt.set(bot.id, new Date(this.now()).toISOString())
     client.registerCallbackListener(TOPIC_ROBOT, (message) => {
-      if (generation !== this.generation) return
-      void this.onStreamMessage(generation, config, client, message as StreamMessage)
+      if (generation !== this.generations.get(bot.id)) return
+      void this.onStreamMessage(bot, runtime, message as StreamMessage)
     })
     void client.connect().catch((error) => {
-      if (generation !== this.generation) return
-      this.error = `连接钉钉失败：${errorMessage(error)}`
-      log.warn('连接钉钉失败', { error })
+      if (generation !== this.generations.get(bot.id)) return
+      this.errors.set(bot.id, `连接钉钉失败：${errorMessage(error)}`)
+      log.warn('连接钉钉失败', { bot: bot.id, error })
     })
-    this.connectTimer = setTimeout(() => {
-      if (generation !== this.generation || client.connected) return
-      this.connected = false
-      this.error = '连接钉钉超时，请检查 AppKey/AppSecret 和网络'
-      log.warn('钉钉 Stream 连接超时', { appKey: mask(config.appKey) })
+    runtime.connectTimer = setTimeout(() => {
+      if (generation !== this.generations.get(bot.id) || client.connected) return
+      this.errors.set(bot.id, '连接钉钉超时，请检查 AppKey/AppSecret 和网络')
+      log.warn('钉钉 Stream 连接超时', { bot: bot.id, appKey: mask(bot.appKey) })
     }, 20_000)
-    this.connectTimer.unref?.()
+    runtime.connectTimer.unref?.()
     log.info('钉钉机器人已启用', {
-      appKey: mask(config.appKey),
-      allowedStaffIds: config.allowedStaffIds.length,
-      actorId: config.actorId,
+      bot: bot.id,
+      appKey: mask(bot.appKey),
+      allowedStaffIds: bot.allowedStaffIds.length,
+      actorId: bot.actorId,
     })
   }
 
   private async onStreamMessage(
-    generation: number,
-    config: DingTalkBotConfig,
-    client: DingTalkClientLike,
+    bot: DingTalkBotConfig,
+    runtime: BotRuntime,
     message: StreamMessage,
   ): Promise<void> {
     const messageId = message.headers?.messageId
@@ -533,7 +676,7 @@ export class DingTalkBotManager {
     if (this.seen.has(messageId)) return
     this.remember(messageId)
     try {
-      client.socketCallBackResponse(messageId, { status: 'SUCCESS' })
+      runtime.client.socketCallBackResponse(messageId, { status: 'SUCCESS' })
     } catch (error) {
       log.warn('钉钉消息确认失败', { error })
     }
@@ -541,18 +684,17 @@ export class DingTalkBotManager {
     try {
       incoming = JSON.parse(message.data) as DingTalkIncomingMessage & { msgId?: string }
     } catch {
-      log.warn('钉钉消息不是合法 JSON')
+      log.warn('钉钉消息不是合法 JSON', { bot: bot.id })
       return
     }
     let reply: string | undefined
     try {
-      reply = await this.handleBotMessage(config, incoming)
+      reply = await this.handleBotMessage(bot, incoming)
     } catch (error) {
       log.warn('处理钉钉消息失败', { error })
       reply = `处理消息失败：${errorMessage(error)}`
     }
-    if (generation !== this.generation) return
-    this.connected = client.connected
+    if (runtime.generation !== this.generations.get(bot.id)) return
     if (reply && incoming.sessionWebhook) {
       try {
         await this.sendWebhook(incoming.sessionWebhook, reply)
@@ -597,22 +739,17 @@ export class DingTalkBotManager {
     }
   }
 
-  private stopClient(): void {
-    this.generation += 1
-    if (this.connectTimer) clearTimeout(this.connectTimer)
-    this.connectTimer = undefined
-    const client = this.client
-    this.client = undefined
-    this.signature = ''
-    this.running = false
-    this.connected = false
-    this.standby = false
-    if (client) {
-      try {
-        client.disconnect()
-      } catch (error) {
-        log.warn('断开钉钉连接失败', { error })
-      }
+  private stopClient(id: string): void {
+    const runtime = this.runtimes.get(id)
+    this.generations.set(id, (this.generations.get(id) ?? 0) + 1)
+    if (!runtime) return
+    if (runtime.connectTimer) clearTimeout(runtime.connectTimer)
+    this.runtimes.delete(id)
+    this.errors.delete(id)
+    try {
+      runtime.client.disconnect()
+    } catch (error) {
+      log.warn('断开钉钉连接失败', { bot: id, error })
     }
   }
 }
