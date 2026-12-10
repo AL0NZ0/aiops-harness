@@ -386,6 +386,7 @@
         <p>平台只通过上游 MCP server 访问外部系统；保存前探测，热加载，后台巡检</p>
       </div>
       <div class="toolbar">
+        <button type="button" class="primary" id="mcp-new">添加 MCP 连接</button>
         <button type="button" class="ghost" id="mcp-edit-toggle">编辑 MCP 配置</button>
         <button type="button" class="ghost" id="mcp-health-check">健康检测</button>
       </div>
@@ -406,6 +407,78 @@
         </table>
       </div>
       <p class="hint">MCP 配置保存在 data/mcp-servers.json，保存前会探测上游、探测通过才落盘并热加载；某个 MCP 不可达时平台仍会启动，对应工具暂时缺失。后台默认每 30 秒巡检一次，连续失败 3 次会摘除该 server 的工具，恢复后自动注册回来；也可以点「健康检测」立即检查。headers 可以配置认证信息：值里支持 `${ENV_NAME}` 占位符，平台在调用上游时从进程环境解析，配置文件和页面里只留占位符。页面和接口只显示 header 名，不显示值；编辑时值留空表示保持原值，删除要显式写 `"clearHeaders": ["Authorization"]` 或 `"clearHeaders": true`。</p>
+      <div id="mcp-form" class="composer" hidden>
+        <div class="composer-row">
+          <label>
+            模板
+            <select id="mcp-template">
+              <option value="kubernetes">Kubernetes</option>
+              <option value="prometheus">Prometheus / VictoriaMetrics</option>
+              <option value="loki">Loki</option>
+              <option value="elasticsearch">Elasticsearch</option>
+              <option value="generic">通用 MCP</option>
+            </select>
+          </label>
+          <label>
+            名称
+            <input id="mcp-name" maxlength="64" placeholder="k8s-prod" autocomplete="off" />
+          </label>
+        </div>
+        <div class="composer-row">
+          <label>
+            系统
+            <select id="mcp-system">
+              <option value="kubernetes">Kubernetes</option>
+              <option value="prometheus">Prometheus</option>
+              <option value="loki">Loki</option>
+              <option value="elasticsearch">Elasticsearch</option>
+            </select>
+          </label>
+          <label>
+            地址
+            <input id="mcp-url" placeholder="http://host.docker.internal:8765/mcp" autocomplete="off" />
+          </label>
+        </div>
+        <div class="composer-row">
+          <label>
+            认证 Header
+            <input id="mcp-header-name" value="Authorization" autocomplete="off" />
+          </label>
+          <label>
+            认证值
+            <input id="mcp-header-value" placeholder="Bearer ${MCP_K8S_TOKEN}" autocomplete="off" />
+          </label>
+        </div>
+        <label class="inline"><input type="checkbox" id="mcp-readonly" checked /> <span>只读（readOnly=true，工具默认可自动执行；变更工具仍可用 mutateTools 显式标出）。取消勾选表示所有工具都按变更执行，每次调用都要审批</span></label>
+        <details id="mcp-advanced" class="advanced">
+          <summary>高级配置（可选：mutateTools / excludeTools / timeoutMs / 额外 Headers）</summary>
+          <div class="composer-row">
+            <label>
+              mutateTools（只读 server 中需要审批的写工具，逗号或换行分隔）
+              <textarea id="mcp-mutate-tools" rows="3" spellcheck="false" placeholder="helm, k8s_delete"></textarea>
+            </label>
+            <label>
+              excludeTools（完全不暴露的工具，逗号或换行分隔）
+              <textarea id="mcp-exclude-tools" rows="3" spellcheck="false" placeholder="kubectl"></textarea>
+            </label>
+          </div>
+          <div class="composer-row advanced-row">
+            <label>
+              超时（毫秒）
+              <input id="mcp-timeout" type="number" min="1000" max="60000" step="1000" placeholder="1000-60000，留空用默认" />
+            </label>
+            <label>
+              额外 Headers（每行 Name: Value）
+              <textarea id="mcp-extra-headers" rows="3" spellcheck="false" placeholder="X-API-Key: ${MCP_API_KEY}"></textarea>
+            </label>
+          </div>
+        </details>
+        <p class="hint">名称只能用英文小写字母、数字和 <code>-</code>，且不能与已有连接重复。认证值可以直接填 token，也可以写 <code>${ENV_NAME}</code> 占位符，平台调用时从进程环境解析。保存前会先探测上游，探测通过才落盘并热加载。</p>
+        <div class="card-actions">
+          <button type="button" class="primary" id="mcp-create">添加并探测</button>
+          <button type="button" class="ghost" id="mcp-cancel">取消</button>
+        </div>
+      </div>
       <div id="mcp-editor" class="composer" hidden>
         <label>mcpServers JSON<textarea id="mcp-json" rows="12" spellcheck="false"></textarea></label>
         <p class="hint">必须是数组；字段 name、system、url、readOnly、mutateTools、excludeTools、headers、timeoutMs，保存时可带 clearHeaders。认证示例：<code>"headers": {"Authorization": "Bearer ${MCP_K8S_TOKEN}"}</code>；不需要认证的 server 不写 headers。保存前会先探测上游，探测通过才落盘。</p>
@@ -435,6 +508,25 @@
           <button type="button" class="ghost" id="model-redaction-toggle" hidden>关闭脱敏</button>
         </div>
         <p class="notice warn" id="model-redaction-warning" hidden>脱敏已关闭：工具输出和用户输入里的明文凭据会直接发送给模型 provider。排查时如果关键证据可能被脱敏，可在任务详情查看脱敏计数。</p>
+      </section>
+      <section class="card" id="model-agent-card">
+        <div class="redaction-head">
+          <div class="panel-title">
+            <strong>任务最大步骤 <span id="model-max-steps-effective" class="pill muted">8 轮</span></strong>
+            <p class="meta">平台任务里模型循环最多调用几轮工具。填 0 表示不限制步骤，其余正整数不设上限；页面配置优先于环境变量 AIOPS_MODEL_MAX_STEPS 和配置文件。保存后对新任务生效，正在运行的任务不受影响。</p>
+          </div>
+        </div>
+        <div class="composer-row">
+          <label>
+            最大步骤
+            <input id="model-max-steps-input" type="number" min="0" step="1" inputmode="numeric" />
+          </label>
+        </div>
+        <p class="hint" id="model-max-steps-source"></p>
+        <div class="card-actions" id="model-max-steps-actions" hidden>
+          <button type="button" class="primary" id="model-max-steps-save">保存</button>
+          <button type="button" class="ghost" id="model-max-steps-reset">恢复默认</button>
+        </div>
       </section>
       <div class="table-wrap">
         <table class="table">

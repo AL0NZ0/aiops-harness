@@ -56,6 +56,7 @@ async function boot(options: {
   approvalPollMs?: number
   allowAdminSelfApproval?: boolean
   agentMaxSteps?: number
+  agentMaxStepsResolver?: () => Promise<number | undefined>
   securityEvent?: (type: string, detail: Record<string, unknown>) => void
   notify?: (event: NotificationEvent) => void
   taskQueue?: boolean
@@ -171,6 +172,7 @@ async function boot(options: {
     ...(options.approvalPollMs !== undefined ? { approvalPollMs: options.approvalPollMs } : {}),
     ...(options.allowAdminSelfApproval !== undefined ? { allowAdminSelfApproval: options.allowAdminSelfApproval } : {}),
     ...(options.agentMaxSteps !== undefined ? { agentMaxSteps: options.agentMaxSteps } : {}),
+    ...(options.agentMaxStepsResolver ? { agentMaxStepsResolver: options.agentMaxStepsResolver } : {}),
     ...(options.securityEvent ? { securityEvent: options.securityEvent } : {}),
     ...(options.notify ? { notify: options.notify } : {}),
     ...(options.taskQueue ? { taskQueue: true } : {}),
@@ -1484,22 +1486,43 @@ test('模型任务的变更也等审批，通过后继续同一条循环', async
   }
 })
 
-test('模型步骤上限支持超过 30 轮', async () => {
-  const steps = Array.from({ length: 35 }, () => ({
+test('模型步骤上限没有 50 轮硬上限，页面配置优先于 fallback', async () => {
+  const steps = Array.from({ length: 60 }, () => ({
     content: '',
     calls: [{ name: 'demo_list_pods', args: '{}' }],
   }))
-  const model = scriptedModel(...steps, { content: '35 轮工具调用后完成' })
-  const ctx = await boot({ model, agentMaxSteps: 40 })
+  const model = scriptedModel(...steps, { content: '60 轮工具调用后完成' })
+  // agentMaxSteps 作为兜底 40，页面 resolver 返回 75；实际应按 75 执行。
+  const ctx = await boot({ model, agentMaxSteps: 40, agentMaxStepsResolver: async () => 75 })
   try {
     const created = await api(ctx.base, 'alice', 'POST', '/api/tasks', {
       prompt: '连续查询 Pod 列表',
     })
     const task = await ctx.platform.waitUntil(created.body.task.id, (item) => item.status === 'succeeded')
-    assert.match(task.result ?? '', /35 轮工具调用后完成/)
+    assert.match(task.result ?? '', /60 轮工具调用后完成/)
     const events = (await api(ctx.base, 'alice', 'GET', `/api/tasks/${task.id}/events`)).body.events
     const stepCount = events.filter((event: { type: string }) => event.type === 'model.step').length
-    assert.equal(stepCount, 36)
+    assert.equal(stepCount, 61)
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('模型最大步骤配置 0 表示不限，不受 fallback 约束', async () => {
+  const steps = Array.from({ length: 12 }, () => ({
+    content: '',
+    calls: [{ name: 'demo_list_pods', args: '{}' }],
+  }))
+  const model = scriptedModel(...steps, { content: '不限步骤后完成' })
+  // fallback 只有 5 轮；如果 0 被当成非法值或 0 轮，任务都会失败。
+  const ctx = await boot({ model, agentMaxSteps: 5, agentMaxStepsResolver: async () => 0 })
+  try {
+    const created = await api(ctx.base, 'alice', 'POST', '/api/tasks', { prompt: '连续查询 Pod 列表' })
+    const task = await ctx.platform.waitUntil(created.body.task.id, (item) => item.status === 'succeeded')
+    assert.match(task.result ?? '', /不限步骤后完成/)
+    const events = (await api(ctx.base, 'alice', 'GET', `/api/tasks/${task.id}/events`)).body.events
+    const stepCount = events.filter((event: { type: string }) => event.type === 'model.step').length
+    assert.equal(stepCount, 13)
   } finally {
     await ctx.close()
   }
@@ -1599,6 +1622,30 @@ test('模型 provider 配置接口：列表可读、只有 admin 能写、key �
       assert.equal(switched.body.redaction, 'off')
       assert.equal((await api(ctx.base, 'alice', 'GET', '/api/model-providers')).body.redaction, 'off')
       assert.equal((await api(ctx.base, 'root', 'PUT', '/api/model-redaction', { redaction: 'standard' })).body.redaction, 'standard')
+
+      // 最大步骤：只有 admin 能写，不设上限，0 表示不限；null 清除页面配置。
+      assert.equal((await api(ctx.base, 'alice', 'PUT', '/api/model-max-steps', { maxSteps: 50 })).status, 403)
+      assert.equal((await api(ctx.base, 'root', 'PUT', '/api/model-max-steps', { maxSteps: -1 })).status, 400)
+      assert.equal((await api(ctx.base, 'root', 'PUT', '/api/model-max-steps', { maxSteps: 1.5 })).status, 400)
+      assert.equal((await api(ctx.base, 'root', 'PUT', '/api/model-max-steps', { maxSteps: '50' })).status, 400)
+      const changedSteps = await api(ctx.base, 'root', 'PUT', '/api/model-max-steps', { maxSteps: 120 })
+      assert.equal(changedSteps.status, 200)
+      assert.deepEqual(changedSteps.body.agent, { maxSteps: 120, source: 'page', configured: 120 })
+      assert.deepEqual((await api(ctx.base, 'alice', 'GET', '/api/model-providers')).body.agent, {
+        maxSteps: 120,
+        source: 'page',
+        configured: 120,
+      })
+      const unlimitedSteps = await api(ctx.base, 'root', 'PUT', '/api/model-max-steps', { maxSteps: 0 })
+      assert.equal(unlimitedSteps.status, 200)
+      assert.deepEqual(unlimitedSteps.body.agent, { maxSteps: 0, source: 'page', configured: 0 })
+      assert.equal((await api(ctx.base, 'root', 'PUT', '/api/model-max-steps', { maxSteps: null })).status, 200)
+      assert.deepEqual((await api(ctx.base, 'root', 'GET', '/api/model-providers')).body.agent, {
+        maxSteps: 8,
+        source: 'default',
+        configured: null,
+      })
+
       assert.equal((await api(ctx.base, 'alice', 'POST', '/api/model-providers', {
         name: 'deepseek',
         baseUrl: 'https://api.deepseek.com/v1',

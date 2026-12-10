@@ -296,6 +296,12 @@ function clampInteger(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.trunc(value)))
 }
 
+/** 正整数配置：非法值回退默认；模型步骤不设上限。 */
+function positiveIntegerOr(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value) || value < 1) return fallback
+  return Math.trunc(value)
+}
+
 function alertSummary(alert: NormalizedAlert): AlertIngestResult['alert'] {
   return { fingerprint: alert.fingerprint, name: alert.name, severity: alert.severity, status: alert.status }
 }
@@ -485,8 +491,10 @@ export interface PlatformOptions {
    * 默认 standard；off 时模型请求直接带原文。
    */
   redactionMode?: () => Promise<RedactionMode>
-  /** 模型循环最多调用几轮，默认 8，范围 1-50。 */
+  /** 模型循环最多调用几轮，默认 8，不设上限；agentMaxStepsResolver 优先于它。 */
   agentMaxSteps?: number
+  /** 每次任务开始时读取页面配置的最大步骤；未配置时回退 agentMaxSteps/默认值。 */
+  agentMaxStepsResolver?: () => Promise<number | undefined>
   /** 回填给模型的单个工具结果上限，避免上下文爆炸；默认 12000 字符。 */
   agentToolOutputChars?: number
   /** 运维通知回调；实现必须是 fire-and-forget，不能阻塞任务和审批。 */
@@ -3683,7 +3691,12 @@ export class Platform {
         },
       })
     }
-    const maxSteps = clampInteger(this.options.agentMaxSteps ?? 8, 1, 50)
+    const configuredMaxSteps = this.options.agentMaxStepsResolver
+      ? await this.options.agentMaxStepsResolver()
+      : undefined
+    // 0 表示不限；未配置（undefined）才回退环境变量/默认值。
+    const stepLimit = configuredMaxSteps ?? this.options.agentMaxSteps
+    const maxSteps = stepLimit === 0 ? Number.POSITIVE_INFINITY : positiveIntegerOr(stepLimit, 8)
     const outputLimit = clampInteger(this.options.agentToolOutputChars ?? 12_000, 500, 100_000)
     const redactor = new ModelRedactor(redactionMode)
     const messages: ChatMessage[] = redactor.redactMessages([

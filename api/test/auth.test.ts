@@ -129,6 +129,34 @@ test('已验证会话按 TTL 命中进程内缓存，登出和停用立即失效
   assert.equal(await ctx.service.verifySession(third.token), undefined)
 })
 
+test('同一会话的并发校验只读一次存储', async () => {
+  class CountingStore extends MemoryAuthStore {
+    sessionReads = 0
+    userReads = 0
+    override async getSession(tokenHash: string) {
+      this.sessionReads += 1
+      return super.getSession(tokenHash)
+    }
+    override async getUser(id: string) {
+      this.userReads += 1
+      return super.getUser(id)
+    }
+  }
+  const clock = new Date('2026-11-19T00:00:00.000Z')
+  const store = new CountingStore()
+  const service = new AuthService(store, { now: () => clock, sessionCacheMs: 0 })
+  await service.createUser({ username: 'alice', password: PASSWORD, roles: ['operator'] })
+  const login = await service.login('alice', PASSWORD)
+  store.sessionReads = 0
+  store.userReads = 0
+  // 首屏和轮询会同时发多个请求；缓存未命中时必须共用同一次会话和用户查询。
+  const results = await Promise.all(Array.from({ length: 5 }, () => service.verifySession(login.token)))
+  assert.equal(store.sessionReads, 1)
+  assert.equal(store.userReads, 1)
+  assert.equal(results.every((item) => item?.user.username === 'alice'), true)
+  assert.equal(new Set(results.map((item) => item?.session.id)).size, 1)
+})
+
 test('登录失败达到阈值后锁定，过期后可以恢复', async () => {
   const ctx = setup({ maxLoginFailures: 3 })
   await ctx.service.createUser({ username: 'alice', password: PASSWORD, roles: ['operator'] })

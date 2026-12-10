@@ -17,7 +17,7 @@ import { createMcpEndpoint, type McpEndpoint } from './mcp-http.ts'
 import { incCounter, observeHttpRequest, renderMetrics, setModelRedactionEnabled } from './metrics.ts'
 import { RedisBackedLimiter, rateLimitConfig, type RateLimitConfig } from './rate-limit.ts'
 import type { RedisCoordinator } from './redis.ts'
-import type { ModelProviderStore, ModelRegistry } from './model-providers.ts'
+import type { AgentSettings, ModelProviderStore, ModelRegistry } from './model-providers.ts'
 import { NOTIFICATION_TYPES, type NotificationStore, type Notifier } from './notifications.ts'
 import type { Platform } from './platform.ts'
 import type { Role, TaskEvent } from './types.ts'
@@ -33,6 +33,8 @@ interface ServerOptions {
   /** 模型 provider 配置；不传时模型配置接口返回空列表。 */
   modelProviders?: ModelProviderStore
   models?: ModelRegistry
+  /** 页面未配置最大步骤时的兜底值；用于接口展示实际生效值。 */
+  agentMaxStepsFallback?: number
   /** 通知配置；不传时通知配置接口返回空数据。 */
   notifications?: NotificationStore
   notifier?: Notifier
@@ -64,6 +66,7 @@ interface Ctx {
   authService?: AuthService
   modelProviders?: ModelProviderStore
   models?: ModelRegistry
+  agentMaxStepsFallback?: number
   notifications?: NotificationStore
   notifier?: Notifier
   mcp: McpEndpoint
@@ -385,6 +388,9 @@ async function handle(
     authService: options.auth,
     ...(options.modelProviders ? { modelProviders: options.modelProviders } : {}),
     ...(options.models ? { models: options.models } : {}),
+    ...(options.agentMaxStepsFallback !== undefined
+      ? { agentMaxStepsFallback: options.agentMaxStepsFallback }
+      : {}),
     ...(options.notifications ? { notifications: options.notifications } : {}),
     ...(options.notifier ? { notifier: options.notifier } : {}),
     mcp,
@@ -1069,6 +1075,7 @@ function match(method: string, pathname: string): { params: Record<string, strin
     { method: 'GET', pattern: /^\/api\/model-providers$/, handle: listModelProviders },
     { method: 'POST', pattern: /^\/api\/model-providers$/, handle: saveModelProvider },
     { method: 'PUT', pattern: /^\/api\/model-redaction$/, handle: saveModelRedaction },
+    { method: 'PUT', pattern: /^\/api\/model-max-steps$/, handle: saveModelMaxSteps },
     { method: 'PUT', pattern: /^\/api\/model-providers\/([^/]+)$/, handle: saveModelProvider },
     { method: 'DELETE', pattern: /^\/api\/model-providers\/([^/]+)$/, handle: deleteModelProvider },
     { method: 'POST', pattern: /^\/api\/model-providers\/([^/]+)\/test$/, handle: probeModelProvider },
@@ -1500,7 +1507,42 @@ async function listModelProviders(ctx: Ctx): Promise<void> {
   sendJson(ctx.res, 200, {
     providers: ctx.modelProviders ? await ctx.modelProviders.list() : [],
     redaction: ctx.modelProviders ? await ctx.modelProviders.getRedaction() : 'standard',
+    agent: await agentSettings(ctx),
   })
+}
+
+/** 页面配置优先，其次 model 配置/环境变量，最后默认 8；没有上限。 */
+async function agentSettings(ctx: Ctx): Promise<AgentSettings> {
+  const configured = ctx.modelProviders ? await ctx.modelProviders.getAgentMaxSteps() : undefined
+  if (configured !== undefined) return { maxSteps: configured, source: 'page', configured }
+  if (ctx.agentMaxStepsFallback !== undefined) {
+    return { maxSteps: ctx.agentMaxStepsFallback, source: 'env', configured: null }
+  }
+  return { maxSteps: 8, source: 'default', configured: null }
+}
+
+async function saveModelMaxSteps(ctx: Ctx): Promise<void> {
+  requireConfigAdmin(ctx)
+  if (!ctx.modelProviders) throw new PlatformError('当前没有模型 provider 存储', 409, 'conflict')
+  const body = await readJson(ctx.req)
+  if (!Object.prototype.hasOwnProperty.call(body, 'maxSteps')) {
+    throw new PlatformError('maxSteps 必须是 0 或大于等于 1 的整数（0 表示不限），传 null 恢复默认', 400, 'bad_request')
+  }
+  const raw = body.maxSteps
+  if (raw !== null && typeof raw !== 'number') {
+    throw new PlatformError('maxSteps 必须是 0 或大于等于 1 的整数（0 表示不限），传 null 恢复默认', 400, 'bad_request')
+  }
+  const before = await ctx.modelProviders.getAgentMaxSteps()
+  let saved: number | undefined
+  try {
+    saved = await ctx.modelProviders.setAgentMaxSteps(raw === null ? undefined : raw)
+  } catch (error) {
+    throw new PlatformError(error instanceof Error ? error.message : 'maxSteps 不合法', 400, 'bad_request')
+  }
+  if (saved !== before) {
+    await auditConfig(ctx, 'model_max_steps_changed', { from: before ?? null, to: saved ?? null })
+  }
+  sendJson(ctx.res, 200, { agent: await agentSettings(ctx) })
 }
 
 async function saveModelRedaction(ctx: Ctx): Promise<void> {

@@ -488,6 +488,7 @@ button.kpi:hover {
   padding-bottom: 6px;
 }
 .composer label.inline input:not([type="checkbox"]) { width: auto; margin: 0; }
+.composer label.inline input[type="checkbox"] { width: auto; margin: 0; flex: 0 0 auto; }
 .composer > div[data-credential-key] { display: grid; gap: 12px; }
 textarea, input, select {
   width: 100%;
@@ -534,6 +535,13 @@ textarea:focus, input:focus, select:focus {
 .composer-row .skill-field { flex: 0 0 300px; }
 .composer-row .number-field { flex: 0 0 220px; }
 .composer-row button[type="submit"] { flex: 0 0 auto; }
+
+/* MCP 添加表单：两列等宽，长标题不把输入框挤到下一行。 */
+#mcp-form .composer-row > label { flex: 1 1 240px; min-width: 0; }
+.composer details.advanced { display: grid; gap: 12px; }
+.composer details.advanced > summary { cursor: pointer; color: var(--secondary); font-size: 12px; }
+.composer-row.advanced-row { align-items: flex-start; }
+.composer label.inline span { min-width: 0; }
 
 /* 模型页：入模前脱敏开关卡，和 provider 表格分隔开。 */
 .redaction-card { margin-bottom: 16px; }

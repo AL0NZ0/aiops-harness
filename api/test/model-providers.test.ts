@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -95,6 +95,45 @@ test('入模脱敏开关：默认 standard，落盘后重启保持，非法值�
     assert.equal(await new ModelRegistry(reloaded).redaction(), 'off')
     await reloaded.setRedaction('standard')
     assert.equal(await reloaded.getRedaction(), 'standard')
+  } finally {
+    await cleanup()
+  }
+})
+
+test('模型最大步骤：页面配置落盘、不设上限、0 表示不限、清除后恢复未配置', async () => {
+  const { dir, cleanup } = await tempDir()
+  try {
+    const file = path.join(dir, 'model-providers.json')
+    const store = new ModelProviderStore(file, SecretBox.fromKey(KEY))
+    assert.equal(await store.getAgentMaxSteps(), undefined)
+    // 不设 50 轮上限，1000 轮也应接受。
+    assert.equal(await store.setAgentMaxSteps(1000), 1000)
+    const raw = JSON.parse(await readFile(file, 'utf8')) as { agent?: { maxSteps?: number } }
+    assert.equal(raw.agent?.maxSteps, 1000)
+
+    const reloaded = new ModelProviderStore(file, SecretBox.fromKey(KEY))
+    assert.equal(await reloaded.getAgentMaxSteps(), 1000)
+    // 0 表示不限，也要能落盘和重新加载。
+    assert.equal(await reloaded.setAgentMaxSteps(0), 0)
+    assert.equal(await new ModelProviderStore(file, SecretBox.fromKey(KEY)).getAgentMaxSteps(), 0)
+    await assert.rejects(() => reloaded.setAgentMaxSteps(-1), /0 或大于等于 1/)
+    await assert.rejects(() => reloaded.setAgentMaxSteps(1.5), /0 或大于等于 1/)
+    await assert.rejects(() => reloaded.setAgentMaxSteps(Number.NaN), /0 或大于等于 1/)
+
+    assert.equal(await reloaded.setAgentMaxSteps(undefined), undefined)
+    const cleared = JSON.parse(await readFile(file, 'utf8')) as { agent?: unknown }
+    assert.equal(cleared.agent, undefined)
+  } finally {
+    await cleanup()
+  }
+})
+
+test('模型最大步骤：损坏的 agent 配置直接报错，不静默清空', async () => {
+  const { dir, cleanup } = await tempDir()
+  try {
+    const file = path.join(dir, 'model-providers.json')
+    await writeFile(file, JSON.stringify({ agent: { maxSteps: '50' } }), 'utf8')
+    await assert.rejects(async () => new ModelProviderStore(file).list(), /agent\.maxSteps/)
   } finally {
     await cleanup()
   }

@@ -86,6 +86,7 @@ const SECURITY_EVENTS = {
   'config.model_provider_saved': '保存模型 Provider',
   'config.model_provider_deleted': '删除模型 Provider',
   'config.model_redaction_changed': '切换入模脱敏',
+  'config.model_max_steps_changed': '调整模型最大步骤',
   'config.notification_settings_saved': '保存通知设置',
   'config.notification_webhook_created': '新增通知 Webhook',
   'config.notification_webhook_updated': '修改通知 Webhook',
@@ -106,6 +107,50 @@ const SYSTEMS = {
   kubernetes: 'Kubernetes',
   loki: 'Loki',
   elasticsearch: 'Elasticsearch',
+}
+
+// 表单模板只填常用字段，地址和 token 都是占位符，不写死任何真实端点。
+const MCP_TEMPLATES = {
+  kubernetes: {
+    system: 'kubernetes',
+    name: 'k8s',
+    url: 'http://host.docker.internal:8765/mcp',
+    headerName: 'Authorization',
+    headerValue: 'Bearer ${MCP_K8S_TOKEN}',
+    readOnly: true,
+  },
+  prometheus: {
+    system: 'prometheus',
+    name: 'vm',
+    url: 'http://host.docker.internal:8081/mcp',
+    headerName: 'Authorization',
+    headerValue: 'Bearer ${MCP_VM_TOKEN}',
+    readOnly: true,
+  },
+  loki: {
+    system: 'loki',
+    name: 'loki',
+    url: 'http://host.docker.internal:3100/mcp',
+    headerName: 'Authorization',
+    headerValue: 'Bearer ${MCP_LOKI_TOKEN}',
+    readOnly: true,
+  },
+  elasticsearch: {
+    system: 'elasticsearch',
+    name: 'es',
+    url: 'http://host.docker.internal:9200/mcp',
+    headerName: 'Authorization',
+    headerValue: 'Bearer ${MCP_ES_TOKEN}',
+    readOnly: true,
+  },
+  generic: {
+    system: 'kubernetes',
+    name: 'mcp',
+    url: 'http://host.docker.internal:8000/mcp',
+    headerName: 'Authorization',
+    headerValue: '',
+    readOnly: false,
+  },
 }
 
 const VIEW_LABELS = {
@@ -226,9 +271,11 @@ const state = {
   mcpNotice: '',
   mcpNoticeTone: '',
   mcpEditorOpen: false,
+  mcpFormOpen: false,
   modelProviders: [],
   modelProvidersLoaded: false,
   modelRedaction: 'standard',
+  modelAgent: null,
   modelEditing: '',
   modelFormOpen: false,
   modelNotice: '',
@@ -1469,6 +1516,11 @@ function renderMcp() {
   }
   const editToggle = $('#mcp-edit-toggle')
   if (editToggle) editToggle.hidden = !writable
+  const newButton = $('#mcp-new')
+  if (newButton) newButton.hidden = !isAdmin()
+  const form = $('#mcp-form')
+  if (form) form.hidden = !isAdmin() || !state.mcpFormOpen
+  if (!isAdmin()) state.mcpFormOpen = false
   if (!writable) {
     const editor = $('#mcp-editor')
     if (editor) editor.hidden = true
@@ -1528,6 +1580,32 @@ function renderModel() {
     }
     if (redactionWarning) redactionWarning.hidden = !off
   }
+  const agent = state.modelAgent
+  const maxStepsInput = $('#model-max-steps-input')
+  const maxStepsEffective = $('#model-max-steps-effective')
+  const maxStepsSource = $('#model-max-steps-source')
+  const maxStepsActions = $('#model-max-steps-actions')
+  if (maxStepsEffective) {
+    maxStepsEffective.textContent = agent ? (agent.maxSteps === 0 ? '不限' : `${agent.maxSteps} 轮`) : '不可用'
+    maxStepsEffective.className = `pill ${agent ? (agent.source === 'page' ? 'read' : 'muted') : 'muted'}`
+  }
+  if (maxStepsInput) {
+    if (agent && document.activeElement !== maxStepsInput) {
+      maxStepsInput.value = String(agent.configured ?? agent.maxSteps)
+    }
+    maxStepsInput.disabled = !writable
+  }
+  if (maxStepsSource) {
+    const effect = agent?.maxSteps === 0 ? '不限制步骤' : `${agent?.maxSteps} 轮`
+    maxStepsSource.textContent = !agent
+      ? ''
+      : agent.source === 'page'
+        ? `当前使用页面配置：${effect}，修改后对新任务生效。`
+        : agent.source === 'env'
+          ? `页面未配置，当前使用环境变量或配置文件的值：${effect}；保存后以页面配置为准。`
+          : '页面未配置，当前使用默认值 8 轮；保存后以页面配置为准。'
+  }
+  if (maxStepsActions) maxStepsActions.hidden = !writable
 }
 
 function openModelEditor(provider) {
@@ -1603,9 +1681,11 @@ async function loadModelProviders(force = false) {
     const result = await api('GET', '/api/model-providers')
     state.modelProviders = result.providers || []
     state.modelRedaction = result.redaction === 'off' ? 'off' : 'standard'
+    state.modelAgent = result.agent || null
   } catch {
     state.modelProviders = []
     state.modelRedaction = 'standard'
+    state.modelAgent = null
   }
   state.modelProvidersLoaded = true
   renderTaskModelOptions()
@@ -3057,15 +3137,37 @@ async function refresh(options = {}) {
   state.inflightPromise = new Promise((resolve) => { finish = resolve })
   if (state.view === 'overview') state.overviewAt = Date.now()
   try {
-    const pending = await api('GET', '/api/approvals?status=pending&limit=1')
-    state.pending = pending.approvals
-    state.pendingTotal = pending.total
-    if (!state.skillOptions) await loadSkillOptions()
-    await loadModelProviders()
-    await loadNotifications()
+    // 待审批数、技能、模型和通知与当前视图的数据互不依赖，先一起发出；
+    // 首屏只等最慢的一个请求，不再为每个串行请求各付一次网络往返。
+    const pendingLoad = api('GET', '/api/approvals?status=pending&limit=1').then((pending) => {
+      state.pending = pending.approvals
+      state.pendingTotal = pending.total
+    })
+    const skillsLoad = state.skillOptions ? null : loadSkillOptions()
+    // 模型页进入时要强制刷新；同一轮里不再重复拉一次 provider 列表。
+    const modelLoad = loadModelProviders(state.view === 'model')
+    const notificationsLoad = loadNotifications()
+    const sideLoads = Promise.all([pendingLoad, skillsLoad, modelLoad, notificationsLoad])
+    // 视图请求先失败时这里不会再 await；先消费拒绝，避免留下未处理的 Promise。
+    sideLoads.catch(() => {})
     if (state.view === 'overview') {
       state.overview = await api('GET', '/api/overview')
     }
+    // 任务列表和选中任务的详情互不依赖，一起发出；刷新带任务号的深链时不再先等列表。
+    const taskDetail = state.view === 'tasks' && state.selectedId
+      ? (() => {
+          const selectedId = state.selectedId
+          const load = Promise.all([
+            api('GET', `/api/tasks/${encodeURIComponent(selectedId)}`),
+            api('GET', `/api/tasks/${encodeURIComponent(selectedId)}/events?limit=100`),
+            api('GET', `/api/tasks/${encodeURIComponent(selectedId)}/audit?limit=100`),
+            api('GET', `/api/approvals?taskId=${encodeURIComponent(selectedId)}&limit=50`),
+          ])
+          // 列表请求先失败时不会再 await 这里，先消费拒绝避免留下未处理的 Promise。
+          load.catch(() => {})
+          return { selectedId, seq: state.taskSeq, load }
+        })()
+      : null
     if (state.view === 'tasks') {
       const query = new URLSearchParams()
       if (state.status) query.set('status', state.status)
@@ -3094,15 +3196,9 @@ async function refresh(options = {}) {
         }
       }
     }
-    if (state.view === 'tasks' && state.selectedId) {
-      const selectedId = state.selectedId
-      const seq = state.taskSeq
-      const [task, events, audit, approvals] = await Promise.all([
-        api('GET', `/api/tasks/${encodeURIComponent(selectedId)}`),
-        api('GET', `/api/tasks/${encodeURIComponent(selectedId)}/events?limit=100`),
-        api('GET', `/api/tasks/${encodeURIComponent(selectedId)}/audit?limit=100`),
-        api('GET', `/api/approvals?taskId=${encodeURIComponent(selectedId)}&limit=50`),
-      ])
+    if (taskDetail) {
+      const [task, events, audit, approvals] = await taskDetail.load
+      const { selectedId, seq } = taskDetail
       // 详情返回前用户可能已经点了别的任务，迟到的响应不能覆盖当前选择。
       if (seq === state.taskSeq && state.selectedId === selectedId) {
         state.task = task.task
@@ -3141,7 +3237,6 @@ async function refresh(options = {}) {
     if (state.view === 'skills') {
       state.skills = (await api('GET', '/api/skills')).skills
     }
-    if (state.view === 'model') await loadModelProviders(true)
     if (state.view === 'alert-sources' && (isAdmin() || canViewSecurity())) {
       state.alertSources = (await api('GET', '/api/alert-sources')).sources || []
       state.alertSourcesLoaded = true
@@ -3175,6 +3270,7 @@ async function refresh(options = {}) {
         state.loginLocks = locksResult.locks
       }
     }
+    await sideLoads
     if (state.errorSource === 'refresh') showError('')
     state.pollPausedUntil = 0
     render()
@@ -4371,6 +4467,135 @@ $('#credential-list').addEventListener('click', async (event) => {
   }
 })
 
+function applyMcpTemplate(key) {
+  const template = MCP_TEMPLATES[key] || MCP_TEMPLATES.generic
+  $('#mcp-system').value = template.system
+  $('#mcp-name').value = suggestMcpName(template.name)
+  $('#mcp-url').value = template.url
+  $('#mcp-header-name').value = template.headerName
+  $('#mcp-header-value').value = template.headerValue
+  $('#mcp-readonly').checked = template.readOnly
+  $('#mcp-mutate-tools').value = ''
+  $('#mcp-exclude-tools').value = ''
+  $('#mcp-timeout').value = ''
+  $('#mcp-extra-headers').value = ''
+}
+
+/** 工具名用空格、逗号或换行分隔；名称里不会出现这些字符。 */
+function splitMcpTools(value) {
+  return value.split(/[\s,，]+/).map((item) => item.trim()).filter(Boolean)
+}
+
+/** 额外 Headers 每行 Name: Value；值里可以继续带冒号（如 URL）。 */
+function parseMcpHeaders(value) {
+  const headers = {}
+  for (const line of value.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const index = trimmed.indexOf(':')
+    if (index <= 0) throw new Error(`Header 行格式不正确：${trimmed}`)
+    const name = trimmed.slice(0, index).trim()
+    const headerValue = trimmed.slice(index + 1).trim()
+    if (!name) throw new Error(`Header 行格式不正确：${trimmed}`)
+    headers[name] = headerValue
+  }
+  return headers
+}
+
+function suggestMcpName(base) {
+  const names = new Set((state.mcpServers || []).map((server) => server.name))
+  if (!names.has(base)) return base
+  for (let index = 2; ; index += 1) {
+    const candidate = `${base}-${index}`
+    if (!names.has(candidate)) return candidate
+  }
+}
+
+$('#mcp-new').addEventListener('click', () => {
+  state.mcpFormOpen = !state.mcpFormOpen
+  if (state.mcpFormOpen) {
+    $('#mcp-template').value = 'kubernetes'
+    applyMcpTemplate('kubernetes')
+  }
+  renderMcp()
+  if (state.mcpFormOpen) $('#mcp-form').scrollIntoView({ behavior: 'smooth', block: 'center' })
+})
+
+$('#mcp-cancel').addEventListener('click', () => {
+  state.mcpFormOpen = false
+  renderMcp()
+})
+
+$('#mcp-template').addEventListener('change', (event) => {
+  applyMcpTemplate(event.target.value)
+})
+
+$('#mcp-create').addEventListener('click', async () => {
+  const name = $('#mcp-name').value.trim()
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) {
+    showError('名称只能用小写字母、数字和 -，且以字母或数字开头')
+    return
+  }
+  if ((state.mcpServers || []).some((server) => server.name === name)) {
+    showError(`MCP 连接名称已存在：${name}`)
+    return
+  }
+  const url = $('#mcp-url').value.trim()
+  if (!/^https?:\/\/\S+$/i.test(url)) {
+    showError('地址必须是 http(s) URL')
+    return
+  }
+  const headerName = $('#mcp-header-name').value.trim()
+  const headerValue = $('#mcp-header-value').value.trim()
+  if (headerValue && !headerName) {
+    showError('填写了认证值时必须同时填写 Header 名')
+    return
+  }
+  let extraHeaders
+  try {
+    extraHeaders = parseMcpHeaders($('#mcp-extra-headers').value)
+  } catch (error) {
+    showError(error.message)
+    return
+  }
+  const timeoutText = $('#mcp-timeout').value.trim()
+  const timeoutMs = timeoutText ? Number(timeoutText) : undefined
+  if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 60000)) {
+    showError('超时必须是 1000 到 60000 之间的整数毫秒')
+    return
+  }
+  const mutateTools = [...new Set(splitMcpTools($('#mcp-mutate-tools').value))]
+  const excludeTools = [...new Set(splitMcpTools($('#mcp-exclude-tools').value))]
+  const server = {
+    name,
+    system: $('#mcp-system').value,
+    url,
+    readOnly: $('#mcp-readonly').checked,
+  }
+  if (mutateTools.length > 0) server.mutateTools = mutateTools
+  if (excludeTools.length > 0) server.excludeTools = excludeTools
+  if (timeoutMs !== undefined) server.timeoutMs = timeoutMs
+  const headers = { ...extraHeaders }
+  if (headerName && headerValue) headers[headerName] = headerValue
+  if (Object.keys(headers).length > 0) server.headers = headers
+  const button = $('#mcp-create')
+  button.disabled = true
+  try {
+    const result = await api('POST', '/api/mcp-servers', { servers: [...(state.mcpServers || []), server] })
+    state.mcpServers = result.servers
+    state.mcpHealth = result.health || []
+    state.mcpFormOpen = false
+    state.mcpNotice = `MCP 连接 ${name} 已添加并热加载。`
+    state.mcpNoticeTone = 'ok'
+    showError('')
+    await refresh()
+  } catch (error) {
+    showError(error.message)
+  } finally {
+    button.disabled = false
+  }
+})
+
 $('#mcp-edit-toggle').addEventListener('click', () => {
   const editor = $('#mcp-editor')
   const open = editor.hidden
@@ -4491,6 +4716,41 @@ $('#model-redaction-toggle').addEventListener('click', async () => {
     state.modelNoticeTone = 'ok'
   } catch (error) {
     state.modelNotice = `切换脱敏失败：${error.message}`
+    state.modelNoticeTone = 'error'
+  }
+  renderModel()
+})
+
+$('#model-max-steps-save').addEventListener('click', async () => {
+  const value = Number($('#model-max-steps-input').value)
+  if (!Number.isSafeInteger(value) || value < 0) {
+    state.modelNotice = '最大步骤必须是 0 或大于等于 1 的整数（0 表示不限）。'
+    state.modelNoticeTone = 'error'
+    renderModel()
+    return
+  }
+  try {
+    const result = await api('PUT', '/api/model-max-steps', { maxSteps: value })
+    state.modelAgent = result.agent || null
+    state.modelNotice = value === 0
+      ? '任务最大步骤已设为不限制，对新任务生效。'
+      : `任务最大步骤已保存为 ${value} 轮，对新任务生效。`
+    state.modelNoticeTone = 'ok'
+  } catch (error) {
+    state.modelNotice = `保存最大步骤失败：${error.message}`
+    state.modelNoticeTone = 'error'
+  }
+  renderModel()
+})
+
+$('#model-max-steps-reset').addEventListener('click', async () => {
+  try {
+    const result = await api('PUT', '/api/model-max-steps', { maxSteps: null })
+    state.modelAgent = result.agent || null
+    state.modelNotice = '已清除页面配置，最大步骤恢复为环境变量/配置文件或默认值。'
+    state.modelNoticeTone = 'ok'
+  } catch (error) {
+    state.modelNotice = `恢复默认失败：${error.message}`
     state.modelNoticeTone = 'error'
   }
   renderModel()
@@ -5354,8 +5614,9 @@ async function applyHashRoute() {
   return true
 }
 
-async function loadSession() {
-  const response = await fetch('/api/auth/me', { credentials: 'same-origin' })
+async function loadSession(sessionRequest, actorsRequest) {
+  const response = await sessionRequest
+  if (!response) throw new Error('认证失败')
   if (response.status === 401) {
     redirectToLogin()
     throw new Error('未登录')
@@ -5374,11 +5635,9 @@ async function loadSession() {
   }
   state.actors = [self]
   // 账号模式也要拿到可见身份列表，否则任务列表只能显示 ownerId。
-  const actorsResponse = await fetch('/api/actors', { credentials: 'same-origin' }).catch(() => undefined)
-  if (actorsResponse?.ok) {
-    const actorsBody = await actorsResponse.json().catch(() => ({}))
-    if (Array.isArray(actorsBody.actors) && actorsBody.actors.length > 0) state.actors = actorsBody.actors
-  }
+  // 请求在 boot 里已经和 /health、/api/auth/me 并行发出，这里只等结果。
+  const actorsBody = await actorsRequest
+  if (Array.isArray(actorsBody?.actors) && actorsBody.actors.length > 0) state.actors = actorsBody.actors
   if (!state.actors.some((person) => person.id === self.id)) state.actors.unshift(self)
   const label = $('#who-label')
   if (label) label.textContent = '当前用户'
@@ -5419,16 +5678,22 @@ function schedulePoll(first = false) {
 }
 
 async function boot() {
-  const health = await fetch('/health').then((item) => item.json()).catch(() => ({}))
+  // /health、当前会话和身份列表互不依赖，先在启动时并行发出；认证模式要等 /health 返回才知道。
+  // 这样首屏数据不用为每个串行请求各等一次网络往返。
+  const healthRequest = fetch('/health').then((item) => item.json()).catch(() => ({}))
+  const sessionRequest = fetch('/api/auth/me', { credentials: 'same-origin' }).catch(() => undefined)
+  const actorsRequest = fetch('/api/actors', { credentials: 'same-origin' })
+    .then((response) => (response.ok ? response.json().catch(() => ({})) : undefined))
+    .catch(() => undefined)
+  const health = await healthRequest
   state.features = health.features || {}
   const versionLabel = $('#app-version')
   if (versionLabel && health.version) versionLabel.textContent = `v${health.version}`
   if (state.features.auth) {
-    await loadSession()
+    await loadSession(sessionRequest, actorsRequest)
   } else {
-    const response = await fetch('/api/actors')
-    const data = await response.json()
-    state.actors = data.actors
+    const data = (await actorsRequest) || {}
+    state.actors = data.actors || []
     if (!state.actors.some((person) => person.id === state.actorId)) state.actorId = state.actors[0]?.id || 'alice'
   }
   const ownerFilter = $('#owner-filter')

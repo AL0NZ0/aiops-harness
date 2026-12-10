@@ -254,6 +254,14 @@ export class AuthService {
     string,
     { user: UserRecord; session: SessionRecord; expiresAt: number }
   >()
+  /**
+   * 同一 token 的并发校验共用一次存储读取。首屏和轮询会同时发出多个请求，
+   * 缓存刚过期时如果各查各的，会把一次会话查询放大成每个请求两次。
+   */
+  private readonly sessionInflight = new Map<
+    string,
+    Promise<{ user: UserRecord; session: SessionRecord } | undefined>
+  >()
   private readonly apiKeyCache = new Map<string, { result: ApiKeyAuthResult; expiresAt: number }>()
   private readonly apiKeyEventMs: number
   private readonly maxLoginFailures: number
@@ -338,6 +346,18 @@ export class AuthService {
       return { user, session }
     }
     if (cached) this.sessionCache.delete(tokenHash)
+    const inflight = this.sessionInflight.get(tokenHash)
+    if (inflight) return inflight
+    const load = this.loadSession(tokenHash).finally(() => {
+      if (this.sessionInflight.get(tokenHash) === load) this.sessionInflight.delete(tokenHash)
+    })
+    this.sessionInflight.set(tokenHash, load)
+    return load
+  }
+
+  /** 缓存未命中时真正查库；同一 token 的并发请求由 verifySession 合并成一次。 */
+  private async loadSession(tokenHash: string): Promise<{ user: UserRecord; session: SessionRecord } | undefined> {
+    const now = this.now()
     const session = await this.store.getSession(tokenHash)
     if (!session) return undefined
     if (session.expiresAt <= now.toISOString() || Date.parse(session.lastSeenAt) + this.sessionIdleMs <= now.getTime()) {
@@ -354,7 +374,7 @@ export class AuthService {
       await this.store.touchSession(tokenHash, lastSeenAt)
       session.lastSeenAt = lastSeenAt
     }
-    this.cacheSession(tokenHash, user, session, nowMs)
+    this.cacheSession(tokenHash, user, session, now.getTime())
     return { user, session }
   }
 

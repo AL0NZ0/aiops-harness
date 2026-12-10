@@ -19,9 +19,13 @@ test('模型配置里的值优先于环境变量', () => {
   )
 })
 
+test('环境变量 0 表示不限制步骤，和页面配置语义一致', () => {
+  assert.deepEqual(resolveAgentLimits({}, { AIOPS_MODEL_MAX_STEPS: '0' }), { maxSteps: 0 })
+})
+
 test('环境变量缺失或非法时不下发，由 Platform 用默认值', () => {
   assert.deepEqual(resolveAgentLimits({}, {}), {})
-  assert.deepEqual(resolveAgentLimits({}, { AIOPS_MODEL_MAX_STEPS: '0', AIOPS_MODEL_TOOL_OUTPUT_CHARS: 'abc' }), {})
+  assert.deepEqual(resolveAgentLimits({}, { AIOPS_MODEL_MAX_STEPS: '-1', AIOPS_MODEL_TOOL_OUTPUT_CHARS: 'abc' }), {})
   assert.deepEqual(resolveAgentLimits({}, { AIOPS_MODEL_MAX_STEPS: '  ' }), {})
 })
 

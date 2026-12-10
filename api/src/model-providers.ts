@@ -36,6 +36,14 @@ export interface ModelChoice {
   model?: string
 }
 
+export interface AgentSettings {
+  /** 实际生效的最大步骤；0 表示不限制，页面未配置时回退环境变量/默认值。 */
+  maxSteps: number
+  source: 'page' | 'env' | 'default'
+  /** 页面显式保存的值；未配置为 null。 */
+  configured: number | null
+}
+
 export interface ResolvedModel {
   model: ChatModel
   provider: string
@@ -72,6 +80,7 @@ const KEYS = new Set([
 export class ModelProviderStore {
   private providers: ModelProvider[] | undefined
   private redaction: RedactionMode = 'standard'
+  private agentMaxSteps: number | undefined
   private version = 0
   private revision = 0
   private loadPromise: Promise<void> | undefined
@@ -113,6 +122,27 @@ export class ModelProviderStore {
       this.redaction = mode
       await this.persist()
       return this.redaction
+    })
+  }
+
+  /** 页面配置的模型最大步骤；0 表示不限，未配置返回 undefined。 */
+  async getAgentMaxSteps(): Promise<number | undefined> {
+    await this.load()
+    return this.agentMaxSteps
+  }
+
+  /** 页面设置最大步骤，0 表示不限；传 undefined 清除页面配置。 */
+  async setAgentMaxSteps(value: number | undefined): Promise<number | undefined> {
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+      throw new Error('agent.maxSteps 必须是 0 或大于等于 1 的整数（0 表示不限）')
+    }
+    return this.enqueue(async () => {
+      await this.load()
+      if (this.agentMaxSteps === value) return this.agentMaxSteps
+      this.revision += 1
+      this.agentMaxSteps = value
+      await this.persist()
+      return this.agentMaxSteps
     })
   }
 
@@ -182,6 +212,7 @@ export class ModelProviderStore {
     const parsed = this.parse(doc.body)
     this.providers = parsed.providers
     this.redaction = parsed.redaction
+    this.agentMaxSteps = parsed.agentMaxSteps
     this.version = doc.version
     if (parsed.needsMigration) await this.persist()
   }
@@ -192,11 +223,17 @@ export class ModelProviderStore {
     const parsed = this.parse(doc.body)
     this.providers = parsed.providers
     this.redaction = parsed.redaction
+    this.agentMaxSteps = parsed.agentMaxSteps
     if (parsed.needsMigration) await this.persist()
   }
 
-  private parse(raw: string | null): { providers: ModelProvider[]; redaction: RedactionMode; needsMigration: boolean } {
-    if (raw === null) return { providers: [], redaction: 'standard', needsMigration: false }
+  private parse(raw: string | null): {
+    providers: ModelProvider[]
+    redaction: RedactionMode
+    agentMaxSteps: number | undefined
+    needsMigration: boolean
+  } {
+    if (raw === null) return { providers: [], redaction: 'standard', agentMaxSteps: undefined, needsMigration: false }
     const parsed: unknown = JSON.parse(raw)
     const record = isRecord(parsed) ? parsed : undefined
     const value = Array.isArray(parsed) ? parsed : record?.providers
@@ -206,6 +243,20 @@ export class ModelProviderStore {
       throw new Error('data/model-providers.json 的 redaction 只能是 standard 或 off')
     }
     const redaction: RedactionMode = rawRedaction === 'off' ? 'off' : 'standard'
+    let agentMaxSteps: number | undefined
+    if (record?.agent !== undefined) {
+      if (!isRecord(record.agent)) throw new Error('data/model-providers.json 的 agent 必须是对象')
+      for (const key of Object.keys(record.agent)) {
+        if (key !== 'maxSteps') throw new Error(`data/model-providers.json 的 agent 包含未知字段 ${key}`)
+      }
+      const rawMaxSteps = record.agent.maxSteps
+      if (rawMaxSteps !== undefined) {
+        if (typeof rawMaxSteps !== 'number' || !Number.isSafeInteger(rawMaxSteps) || rawMaxSteps < 0) {
+          throw new Error('data/model-providers.json 的 agent.maxSteps 必须是 0 或大于等于 1 的整数（0 表示不限）')
+        }
+        agentMaxSteps = rawMaxSteps
+      }
+    }
     const names = new Set<string>()
     let needsMigration = false
     const providers = (value ?? []).map((item, index) => {
@@ -233,6 +284,7 @@ export class ModelProviderStore {
         return provider
       }),
       redaction,
+      agentMaxSteps,
       needsMigration,
     }
   }
@@ -243,7 +295,15 @@ export class ModelProviderStore {
       ...(provider.apiKey ? { apiKey: this.codec.encrypt(provider.apiKey) } : {}),
     }))
     this.version = await this.backend.write(
-      JSON.stringify({ providers, redaction: this.redaction }, null, 2),
+      JSON.stringify(
+        {
+          providers,
+          redaction: this.redaction,
+          ...(this.agentMaxSteps !== undefined ? { agent: { maxSteps: this.agentMaxSteps } } : {}),
+        },
+        null,
+        2,
+      ),
       this.version,
     )
   }

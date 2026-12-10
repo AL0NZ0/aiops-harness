@@ -45,6 +45,8 @@ export interface RunningConfig {
   secureCookies: boolean
   modelProviders: ModelProviderStore
   models: ModelRegistry
+  /** 页面未配置最大步骤时的兜底值（model 配置/环境变量/默认 8）。 */
+  agentMaxStepsFallback?: number
   notifications: NotificationStore
   notifier: Notifier
   /** 配置了 AIOPS_REDIS_URL 时存在；不配置则所有协调能力退回单进程。 */
@@ -167,8 +169,8 @@ export async function compose(
   await modelProviders.list()
   setModelRedactionEnabled((await modelProviders.getRedaction()) !== 'off')
   const agent = buildAgentModel(config.model)
-  // 模型 provider 模式下 buildAgentModel 提前返回空对象，步骤和输出上限要靠环境变量兜底，
-  // 否则 Platform 会退回硬编码的 8 步。
+  // 页面「能力 → 模型」里的最大步骤优先；未配置时用环境变量/model 配置兜底，
+  // 再没有才用硬编码的 8 步。输出上限仍走环境变量。
   const agentLimits = resolveAgentLimits(agent)
   const models = new ModelRegistry(
     modelProviders,
@@ -287,6 +289,7 @@ export async function compose(
     ...(Number.isFinite(taskDrainMs) ? { taskDrainMs } : {}),
     ...(process.env.AIOPS_MODEL_DISABLE === '1' ? {} : { modelResolver: models }),
     redactionMode: () => models.redaction(),
+    agentMaxStepsResolver: () => modelProviders.getAgentMaxSteps(),
     ...(agentLimits.maxSteps !== undefined ? { agentMaxSteps: agentLimits.maxSteps } : {}),
     ...(agentLimits.toolOutputChars !== undefined ? { agentToolOutputChars: agentLimits.toolOutputChars } : {}),
     notify,
@@ -448,6 +451,7 @@ export async function compose(
     secureCookies: process.env.AIOPS_COOKIE_SECURE === '1',
     modelProviders,
     models,
+    ...(agentLimits.maxSteps !== undefined ? { agentMaxStepsFallback: agentLimits.maxSteps } : {}),
     notifications,
     notifier,
     ...(redis ? { redis } : {}),
@@ -592,7 +596,8 @@ function buildAgentModel(value: unknown): {
   const timeoutMs = Number(process.env.AIOPS_MODEL_TIMEOUT_MS ?? raw?.timeoutMs ?? 120_000)
   const maxTokens = Number(process.env.AIOPS_MODEL_MAX_TOKENS ?? raw?.maxTokens ?? 4096)
   const temperature = Number(process.env.AIOPS_MODEL_TEMPERATURE ?? raw?.temperature ?? 0.2)
-  const maxSteps = Number(process.env.AIOPS_MODEL_MAX_STEPS ?? raw?.maxSteps ?? 8)
+  const envMaxSteps = process.env.AIOPS_MODEL_MAX_STEPS?.trim()
+  const maxSteps = envMaxSteps ? Number(envMaxSteps) : Number(raw?.maxSteps ?? 8)
   const toolOutputChars = Number(
     process.env.AIOPS_MODEL_TOOL_OUTPUT_CHARS ?? raw?.toolOutputChars ?? 12_000,
   )
@@ -631,7 +636,9 @@ export function resolveAgentLimits(
   agent: { maxSteps?: number; toolOutputChars?: number },
   env: NodeJS.ProcessEnv = process.env,
 ): { maxSteps?: number; toolOutputChars?: number } {
-  const maxSteps = agent.maxSteps ?? optionalPositiveInt(env.AIOPS_MODEL_MAX_STEPS)
+  // 环境变量 0 与页面一致，表示不限制步骤。
+  const envMaxSteps = env.AIOPS_MODEL_MAX_STEPS?.trim()
+  const maxSteps = agent.maxSteps ?? (envMaxSteps === '0' ? 0 : optionalPositiveInt(envMaxSteps))
   const toolOutputChars = agent.toolOutputChars ?? optionalPositiveInt(env.AIOPS_MODEL_TOOL_OUTPUT_CHARS)
   return {
     ...(maxSteps !== undefined ? { maxSteps } : {}),
