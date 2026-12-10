@@ -111,6 +111,22 @@ test(
       assert.equal((await reopened.getApproval(approvalId))?.consumed, true)
       assert.equal((await reopened.eventsFor(taskId)).length, 1)
       assert.equal((await reopened.auditsFor(taskId)).length, 1)
+      // 最近 N 条要能在大 JSON 行上工作：先取 seq 再按区间读回，不能对整行做 filesort。
+      const big = 'x'.repeat(200_000)
+      for (let index = 0; index < 3; index += 1) {
+        await reopened.appendEvent({
+          id: nid('evt'),
+          taskId,
+          type: 'tool.result',
+          at: now,
+          data: { tool: 'demo.pods', result: { index, big } },
+        })
+      }
+      assert.equal(await reopened.countEvents(taskId), 4)
+      const recent = await reopened.recentEvents(taskId, 2)
+      assert.equal(recent.length, 2)
+      assert.equal((recent[1]?.data as { result: { index: number } }).result.index, 2)
+      assert.equal((await reopened.eventById(taskId, recent[0]!.id))?.type, 'tool.result')
       await reopened.close()
     } finally {
       // 断言失败时也要释放连接池，否则测试进程会一直挂着。

@@ -1217,7 +1217,7 @@ function renderDetail() {
     ${state.auditTotal > state.audit.length ? `<p class="muted">仅显示最近 ${state.audit.length} 条审计，共 ${state.auditTotal} 条。</p>` : ''}
   `
   const approvalKey = [...state.approvals, ...state.taskApprovals].map((item) => `${item.id}:${item.status}`).join('|')
-  const key = `${task.id}:${task.status}:${task.updatedAt}:${JSON.stringify(task.usage || null)}:${state.events.at(-1)?.id || ''}:${state.events.length}:${state.audit.length}:${approvalKey}`
+  const key = `${task.id}:${task.status}:${task.updatedAt}:${JSON.stringify(task.usage || null)}:${state.events.at(-1)?.id || ''}:${state.events.length}:${state.audit.length}:${approvalKey}:${Object.keys(state.fullEvents).length}`
   paint('#task-detail', key, html)
 }
 

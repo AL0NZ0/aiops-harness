@@ -149,10 +149,17 @@ class MySqlBase implements StoreTx {
   }
 
   async recentEvents(taskId: string, limit: number): Promise<TaskEvent[]> {
-    // 先倒序取最近 N 条，再翻回正序；避免为了首屏把整段工具返回读进内存。
-    const rows = await this.rows(
-      'SELECT * FROM (SELECT * FROM task_events WHERE task_id = ? ORDER BY seq DESC LIMIT ?) recent ORDER BY seq ASC',
+    // 先只用索引取最近 N 条 seq，再按 seq 区间正序读回整行。
+    // 不能在派生表里对包含 JSON 大字段的行排序：数据行一大会直接撞上 sort buffer 上限。
+    const seqRows = await this.rows(
+      'SELECT seq FROM task_events WHERE task_id = ? ORDER BY seq DESC LIMIT ?',
       [taskId, limit],
+    )
+    if (seqRows.length === 0) return []
+    const oldest = seqRows[seqRows.length - 1]?.seq
+    const rows = await this.rows(
+      'SELECT * FROM task_events WHERE task_id = ? AND seq >= ? ORDER BY seq ASC',
+      [taskId, oldest],
     )
     return rows.map(eventOf)
   }
