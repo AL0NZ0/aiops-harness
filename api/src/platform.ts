@@ -1753,6 +1753,42 @@ export class Platform {
     return this.store.purgeTerminalTasksBefore(cutoff)
   }
 
+  /**
+   * 页面首屏只取最近 N 条事件：存储层直接 LIMIT，不先把整段过程读进内存。
+   * total 仍是全量条数，live 片段计入其中；调用方负责按预览规则裁剪大字段。
+   */
+  async listRecentEvents(
+    actorId: string,
+    taskId: string,
+    limit: number,
+  ): Promise<{ events: TaskEvent[]; total: number }> {
+    const task = await this.getTask(actorId, taskId)
+    const [stored, storedTotal] = await Promise.all([
+      this.store.recentEvents(taskId, limit),
+      this.store.countEvents(taskId),
+    ])
+    const events = stored.map((event) => structuredClone(event))
+    const live = TERMINAL.has(task.status) ? undefined : await this.readLiveDelta(taskId)
+    if (live) {
+      events.push({
+        id: `live:${taskId}:${live.seq}`,
+        taskId,
+        type: 'model.delta',
+        at: live.at,
+        data: { text: live.text, live: true },
+      })
+    }
+    return { events: events.slice(-limit), total: storedTotal + (live ? 1 : 0) }
+  }
+
+  /** 单条事件完整内容：列表预览被截断时按需读取，仍走任务可见性校验。 */
+  async getEvent(actorId: string, taskId: string, eventId: string): Promise<TaskEvent> {
+    await this.getTask(actorId, taskId)
+    const event = await this.store.eventById(taskId, eventId)
+    if (!event) throw new PlatformError('没有这个事件', 404, 'event_not_found')
+    return event
+  }
+
   async listEvents(actorId: string, taskId: string, after?: string): Promise<TaskEvent[]> {
     const task = await this.getTask(actorId, taskId)
     const events: TaskEvent[] = (await this.store.eventsFor(taskId)).map((event) => structuredClone(event))

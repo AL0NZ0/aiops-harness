@@ -145,13 +145,26 @@ class MySqlBase implements StoreTx {
 
   async eventsFor(taskId: string): Promise<TaskEvent[]> {
     const rows = await this.rows('SELECT * FROM task_events WHERE task_id = ? ORDER BY seq ASC', [taskId])
-    return rows.map((row) => ({
-      id: String(row.id),
-      taskId: String(row.task_id),
-      type: String(row.type),
-      at: String(row.at),
-      data: parseJson(row.data),
-    }))
+    return rows.map(eventOf)
+  }
+
+  async recentEvents(taskId: string, limit: number): Promise<TaskEvent[]> {
+    // 先倒序取最近 N 条，再翻回正序；避免为了首屏把整段工具返回读进内存。
+    const rows = await this.rows(
+      'SELECT * FROM (SELECT * FROM task_events WHERE task_id = ? ORDER BY seq DESC LIMIT ?) recent ORDER BY seq ASC',
+      [taskId, limit],
+    )
+    return rows.map(eventOf)
+  }
+
+  async countEvents(taskId: string): Promise<number> {
+    const rows = await this.rows('SELECT COUNT(*) AS n FROM task_events WHERE task_id = ?', [taskId])
+    return Number(rows[0]?.n ?? 0)
+  }
+
+  async eventById(taskId: string, id: string): Promise<TaskEvent | undefined> {
+    const rows = await this.rows('SELECT * FROM task_events WHERE task_id = ? AND id = ? LIMIT 1', [taskId, id])
+    return rows[0] ? eventOf(rows[0]) : undefined
   }
 
   async saveApproval(approval: Approval): Promise<void> {
@@ -1273,6 +1286,16 @@ function mcpSessionOf(row: RowDataPacket): McpSessionRecord {
     autoTask: Number(row.auto_task) === 1,
     createdAt: String(row.created_at),
     lastSeenAt: String(row.last_seen_at),
+  }
+}
+
+function eventOf(row: RowDataPacket): TaskEvent {
+  return {
+    id: String(row.id),
+    taskId: String(row.task_id),
+    type: String(row.type),
+    at: String(row.at),
+    data: parseJson(row.data),
   }
 }
 

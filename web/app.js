@@ -228,6 +228,8 @@ const state = {
   task: null,
   events: [],
   eventTotal: 0,
+  // 预览被截断的事件，用户点「加载完整返回」后按事件号缓存在这里。
+  fullEvents: {},
   audit: [],
   auditTotal: 0,
   pollPausedUntil: 0,
@@ -1092,6 +1094,20 @@ function detailsBlock(summary, text) {
   return `<details class="event-detail"><summary>${esc(summary)}</summary><pre class="event">${esc(text)}</pre></details>`
 }
 
+function formatBytes(bytes) {
+  const size = Number(bytes) || 0
+  if (size >= 1024 * 1024) return `${(size / 1024 / 1024).toFixed(1)} MB`
+  if (size >= 1024) return `${Math.round(size / 1024)} KB`
+  return `${size} B`
+}
+
+function resultText(value) {
+  if (typeof value === 'string') return value
+  // 几 MB 的工具返回不再做缩进美化，否则字符串化会把主线程卡住。
+  const compact = JSON.stringify(value)
+  return compact && compact.length > 200000 ? compact : JSON.stringify(value, null, 2)
+}
+
 function approvalInline(approvalId) {
   const approval = findApproval(approvalId)
   if (!approval) return ''
@@ -1108,7 +1124,17 @@ function eventDetail(event) {
   const data = event.data || {}
   const parts = []
   if (event.type === 'tool.called' && data.args) parts.push(detailsBlock('调用参数', JSON.stringify(data.args, null, 2)))
-  if (event.type === 'tool.result' && data.result !== undefined) parts.push(detailsBlock('工具返回', JSON.stringify(data.result, null, 2)))
+  if (event.type === 'tool.result' && data.result !== undefined) {
+    const full = state.fullEvents[event.id]
+    if (full && full.data && full.data.result !== undefined) {
+      parts.push(detailsBlock('工具返回（完整）', resultText(full.data.result)))
+    } else if (data.resultTruncated) {
+      // 列表只带前 12000 字符；完整内容按事件号按需拉取，避免首屏传几 MB。
+      parts.push(`<details class="event-detail"><summary>工具返回（预览，完整 ${formatBytes(data.resultBytes)}）</summary><pre class="event">${esc(resultText(data.result))}</pre><button type="button" class="link" data-load-event="${esc(event.id)}" data-load-task="${esc(event.taskId)}">加载完整返回</button></details>`)
+    } else {
+      parts.push(detailsBlock('工具返回', JSON.stringify(data.result, null, 2)))
+    }
+  }
   if (event.type === 'tool.result' && data.error) parts.push(`<pre class="event bad">${esc(data.error)}</pre>`)
   if (event.type === 'tool.redaction' && data.redactions) {
     parts.push(detailsBlock('脱敏计数', JSON.stringify(data.redactions, null, 2)))
@@ -2936,6 +2962,24 @@ async function copyText(text) {
 }
 
 document.addEventListener('click', async (event) => {
+  const loadEvent = event.target.closest('[data-load-event]')
+  if (loadEvent) {
+    const eventId = loadEvent.dataset.loadEvent
+    const taskId = loadEvent.dataset.loadTask
+    if (!eventId || !taskId || state.fullEvents[eventId]) return
+    loadEvent.disabled = true
+    loadEvent.textContent = '加载中…'
+    try {
+      const data = await api('GET', `/api/tasks/${encodeURIComponent(taskId)}/events/${encodeURIComponent(eventId)}`)
+      state.fullEvents[eventId] = data.event
+      render()
+    } catch (error) {
+      loadEvent.disabled = false
+      loadEvent.textContent = '加载失败，重试'
+      showError(error.message, 'refresh')
+    }
+    return
+  }
   const openConfig = event.target.closest('[data-open-client-config]')
   if (openConfig) {
     openClientConfig()
@@ -3159,7 +3203,7 @@ async function refresh(options = {}) {
           const selectedId = state.selectedId
           const load = Promise.all([
             api('GET', `/api/tasks/${encodeURIComponent(selectedId)}`),
-            api('GET', `/api/tasks/${encodeURIComponent(selectedId)}/events?limit=100`),
+            api('GET', `/api/tasks/${encodeURIComponent(selectedId)}/events?limit=100&preview=1`),
             api('GET', `/api/tasks/${encodeURIComponent(selectedId)}/audit?limit=100`),
             api('GET', `/api/approvals?taskId=${encodeURIComponent(selectedId)}&limit=50`),
           ])
@@ -3391,7 +3435,7 @@ async function selectTask(taskId) {
   try {
     const [task, events, audit, approvals] = await Promise.all([
       api('GET', `/api/tasks/${encodeURIComponent(taskId)}`),
-      api('GET', `/api/tasks/${encodeURIComponent(taskId)}/events?limit=100`),
+      api('GET', `/api/tasks/${encodeURIComponent(taskId)}/events?limit=100&preview=1`),
       api('GET', `/api/tasks/${encodeURIComponent(taskId)}/audit?limit=100`),
       api('GET', `/api/approvals?taskId=${encodeURIComponent(taskId)}&limit=50`),
     ])

@@ -127,6 +127,14 @@ export interface Store extends StoreTx {
   queryTasks(query: TaskQuery): Promise<QueryPage<Task>>
   queryApprovals(query: ApprovalQuery): Promise<QueryPage<Approval>>
   /**
+   * 任务详情首屏只需要最近 N 条事件：MySQL 用 ORDER BY seq DESC LIMIT 下推，
+   * 不把整段过程（工具返回可能几 MB）全部读进内存；内存实现等价切片。
+   */
+  recentEvents(taskId: string, limit: number): Promise<TaskEvent[]>
+  countEvents(taskId: string): Promise<number>
+  /** 单条事件详情：预览被截断时，页面按事件号按需拉完整内容。 */
+  eventById(taskId: string, id: string): Promise<TaskEvent | undefined>
+  /**
    * 跨实例互斥：拿到锁才执行 fn，拿不到返回 undefined。
    * MySQL 用 GET_LOCK；内存实现只保证单进程内互斥。
    */
@@ -296,6 +304,22 @@ export class MemoryStore extends MemoryAuthStore implements Store {
 
   async eventsFor(taskId: string): Promise<TaskEvent[]> {
     return this.events.filter((event) => event.taskId === taskId).map((event) => structuredClone(event))
+  }
+
+  async recentEvents(taskId: string, limit: number): Promise<TaskEvent[]> {
+    return this.events
+      .filter((event) => event.taskId === taskId)
+      .slice(-limit)
+      .map((event) => structuredClone(event))
+  }
+
+  async countEvents(taskId: string): Promise<number> {
+    return this.events.filter((event) => event.taskId === taskId).length
+  }
+
+  async eventById(taskId: string, id: string): Promise<TaskEvent | undefined> {
+    const event = this.events.find((item) => item.taskId === taskId && item.id === id)
+    return event ? structuredClone(event) : undefined
   }
 
   async saveApproval(approval: Approval): Promise<void> {

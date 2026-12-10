@@ -2813,6 +2813,72 @@ test('任务、审批、事件和审计支持分页，单条审批有可见性�
   }
 })
 
+test('事件预览截断大工具返回，完整内容按事件号按需读取', async () => {
+  const ctx = await boot()
+  try {
+    const task = await ctx.platform.createTask('alice', { title: 'big-result', prompt: '排查', skill: 'monitoring-analysis' })
+    const now = new Date().toISOString()
+    const big = 'x'.repeat(20_000)
+    await ctx.store.appendEvent({
+      id: 'evt_big',
+      taskId: task.id,
+      type: 'tool.result',
+      at: now,
+      data: { tool: 'demo.pods', result: { items: [big] } },
+    })
+    const preview = await api(ctx.base, 'alice', 'GET', `/api/tasks/${task.id}/events?limit=10&preview=1`)
+    const truncated = preview.body.events.find((event: TaskEvent) => event.id === 'evt_big')
+    const truncatedData = truncated.data as { result: string; resultTruncated?: boolean; resultBytes?: number }
+    assert.equal(truncatedData.resultTruncated, true)
+    assert.equal(truncatedData.result.length, 12_000)
+    assert.ok(truncatedData.resultBytes! > 20_000)
+    // 不带 preview 的调用（外部 Agent / API）保持原文。
+    const plain = await api(ctx.base, 'alice', 'GET', `/api/tasks/${task.id}/events?limit=10`)
+    const plainData = plain.body.events.find((event: TaskEvent) => event.id === 'evt_big').data as { resultTruncated?: boolean }
+    assert.equal(plainData.resultTruncated, undefined)
+    // 完整内容按事件号单独拉，仍受任务可见性约束。
+    const full = await api(ctx.base, 'alice', 'GET', `/api/tasks/${task.id}/events/evt_big`)
+    assert.equal(full.body.event.data.result.items[0].length, 20_000)
+    assert.equal((await api(ctx.base, 'bob', 'GET', `/api/tasks/${task.id}/events/evt_big`)).status, 404)
+    assert.equal((await api(ctx.base, 'alice', 'GET', `/api/tasks/${task.id}/events/evt_missing`)).status, 404)
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('大型 JSON 响应按 Accept-Encoding 压缩，解压后与原文一致', async () => {
+  const ctx = await boot()
+  try {
+    for (let index = 0; index < 5; index += 1) {
+      await ctx.platform.createTask('alice', { title: `payload-${index}`, prompt: '排查', skill: 'monitoring-analysis' })
+    }
+    const raw = (headers: Record<string, string>) =>
+      new Promise<{ status: number; headers: import('node:http').IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+        const req = httpRequest(new URL('/api/tasks', ctx.base), { headers: { 'x-actor-id': 'alice', ...headers } }, (res) => {
+          const chunks: Buffer[] = []
+          res.on('data', (chunk: Buffer) => chunks.push(chunk))
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }))
+        })
+        req.on('error', reject)
+        req.end()
+      })
+    const identity = await raw({ 'accept-encoding': 'identity' })
+    const gz = await raw({ 'accept-encoding': 'gzip' })
+    const br = await raw({ 'accept-encoding': 'br' })
+    assert.equal(identity.status, 200)
+    assert.equal(gz.headers['content-encoding'], 'gzip')
+    assert.equal(br.headers['content-encoding'], 'br')
+    assert.match(String(gz.headers.vary), /Accept-Encoding/)
+    assert.deepEqual(gunzipSync(gz.body), identity.body)
+    assert.deepEqual(brotliDecompressSync(br.body), identity.body)
+    assert.ok(gz.body.length < identity.body.length)
+    assert.ok(br.body.length < identity.body.length)
+    assert.equal(JSON.parse(identity.body.toString()).total, 5)
+  } finally {
+    await ctx.close()
+  }
+})
+
 test('挂起审批超时自动拒绝，DSH 任务标失败并写审计和事件', async () => {
   const ctx = await boot()
   try {

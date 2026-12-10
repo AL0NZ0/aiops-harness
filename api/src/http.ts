@@ -5,8 +5,9 @@ import { isIP } from 'node:net'
 import { createServer as createHttpsServer } from 'node:https'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { Readable } from 'node:stream'
 import { promisify } from 'node:util'
-import { brotliCompress, constants as zlibConstants, gzip } from 'node:zlib'
+import { brotliCompress, constants as zlibConstants, createBrotliCompress, createGzip, gzip } from 'node:zlib'
 import { parseAssetWorkbook } from './asset-io.ts'
 import { AuthError, AuthService, hashToken, toPublicUser, type ApiKeyView } from './auth.ts'
 import type { ApiKeyRecord, ApiScope, SessionRecord, UserRecord } from './auth-store.ts'
@@ -363,15 +364,14 @@ async function handle(
       const headers = {
         etag: cached.etag,
         'cache-control': 'private, no-cache',
-        vary: 'Cookie, Authorization',
+        vary: JSON_VARY,
       }
       if (notModified(req, cached.etag)) {
         res.writeHead(304, headers)
         res.end()
         return
       }
-      res.writeHead(200, { ...headers, 'content-type': 'application/json; charset=utf-8' })
-      res.end(cached.body)
+      writeJsonBody(res, 200, cached.body, headers)
       return
     }
     incCounter('aiops_http_cache_total', { result: 'miss' })
@@ -1052,6 +1052,7 @@ function match(method: string, pathname: string): { params: Record<string, strin
     { method: 'GET', pattern: /^\/api\/overview$/, handle: overview },
     { method: 'GET', pattern: /^\/api\/tasks$/, handle: listTasks },
     { method: 'GET', pattern: /^\/api\/tasks\/([^/]+)\/events$/, handle: events },
+    { method: 'GET', pattern: /^\/api\/tasks\/([^/]+)\/events\/([^/]+)$/, handle: getTaskEvent },
     { method: 'GET', pattern: /^\/api\/tasks\/([^/]+)\/audit$/, handle: audit },
     { method: 'GET', pattern: /^\/api\/tasks\/([^/]+)\/audit\/export$/, handle: exportTaskAudit },
     { method: 'POST', pattern: /^\/api\/tasks\/([^/]+)\/retry$/, handle: retryTask },
@@ -1126,7 +1127,13 @@ function match(method: string, pathname: string): { params: Record<string, strin
     if (route.method !== method) continue
     const found = pathname.match(route.pattern)
     if (!found) continue
-    return { params: { id: found[1] ? decodeURIComponent(found[1]) : '' }, handle: route.handle }
+    return {
+      params: {
+        id: found[1] ? decodeURIComponent(found[1]) : '',
+        ...(found[2] ? { id2: decodeURIComponent(found[2]) } : {}),
+      },
+      handle: route.handle,
+    }
   }
   return undefined
 }
@@ -1289,14 +1296,55 @@ async function events(ctx: Ctx): Promise<void> {
     return
   }
   const after = ctx.url.searchParams.get('after') ?? undefined
+  const limit = readPage(ctx).limit
+  const preview = ctx.url.searchParams.get('preview') === '1'
+  // 页面首屏只取最近 N 条，存储层直接 LIMIT；带 after 的增量/流式读取仍走全量语义。
+  if (limit !== undefined && !after) {
+    const { events, total } = await ctx.platform.listRecentEvents(ctx.actorId, taskId, limit)
+    sendJson(ctx.res, 200, {
+      events: preview ? events.map(previewEvent) : events,
+      total,
+      limit,
+    })
+    return
+  }
   const events = await ctx.platform.listEvents(ctx.actorId, taskId, after)
   // 过程记录按时间正序，limit 取最近 N 条；total 用于页面提示。
-  const limit = readPage(ctx).limit
   sendJson(ctx.res, 200, {
     events: limit ? events.slice(-limit) : events,
     total: events.length,
     limit: limit ?? null,
   })
+}
+
+async function getTaskEvent(ctx: Ctx): Promise<void> {
+  const event = await ctx.platform.getEvent(ctx.actorId, ctx.params.id ?? '', ctx.params.id2 ?? '')
+  sendJson(ctx.res, 200, { event })
+}
+
+/**
+ * 列表预览：工具返回可能是几 MB 的 PodList，页面首屏没必要全量传和渲染。
+ * 超过 12000 字符的结果只给前缀和原始大小，完整内容按事件号单独拉取。
+ * 12000 与模型入模截断默认值一致，页面看到的和模型看到的证据范围相同。
+ */
+const EVENT_PREVIEW_CHARS = 12_000
+
+function previewEvent(event: TaskEvent): TaskEvent {
+  const data = event.data
+  if (event.type !== 'tool.result' || !data || typeof data !== 'object' || Array.isArray(data)) return event
+  const record = data as Record<string, unknown>
+  if (record.result === undefined) return event
+  const text = typeof record.result === 'string' ? record.result : JSON.stringify(record.result)
+  if (text.length <= EVENT_PREVIEW_CHARS) return event
+  return {
+    ...event,
+    data: {
+      ...record,
+      result: text.slice(0, EVENT_PREVIEW_CHARS),
+      resultTruncated: true,
+      resultBytes: Buffer.byteLength(text, 'utf8'),
+    },
+  }
 }
 
 async function audit(ctx: Ctx): Promise<void> {
@@ -2248,23 +2296,59 @@ async function sendPage(res: ServerResponse, filename: string): Promise<void> {
   res.end(variant.body)
 }
 
+const JSON_VARY = 'Cookie, Authorization, Accept-Encoding'
+
+/** 大 JSON 按 Accept-Encoding 流式压缩；ETag 仍按未压缩内容算，Vary 带上编码。 */
+function jsonEncoding(req: IncomingMessage, length: number): 'br' | 'gzip' | undefined {
+  if (length < 1_024) return undefined
+  if (acceptsEncoding(req, 'br')) return 'br'
+  if (acceptsEncoding(req, 'gzip')) return 'gzip'
+  return undefined
+}
+
+function writeJsonBody(
+  res: ServerResponse,
+  status: number,
+  payload: string,
+  headers: Record<string, string>,
+): void {
+  const encoding = jsonEncoding(res.req, payload.length)
+  if (!encoding) {
+    res.writeHead(status, { ...headers, 'content-type': 'application/json; charset=utf-8' })
+    res.end(payload)
+    return
+  }
+  res.writeHead(status, {
+    ...headers,
+    'content-type': 'application/json; charset=utf-8',
+    'content-encoding': encoding,
+  })
+  const compressor = encoding === 'br'
+    ? createBrotliCompress({ params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } })
+    : createGzip({ level: 6 })
+  compressor.on('error', () => res.destroy())
+  Readable.from([payload]).on('error', () => res.destroy()).pipe(compressor).pipe(res)
+}
+
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body)
   const etag = etagOf(payload)
   if (res.req.method === 'GET' && status === 200) {
     const target = (res as CacheableResponse)[SEND_CACHE]
     target?.cache.set(target.key, payload, etag)
+    const headers = { etag, 'cache-control': 'private, no-cache', vary: JSON_VARY }
     res.setHeader('etag', etag)
     res.setHeader('cache-control', 'private, no-cache')
-    res.setHeader('vary', 'Cookie, Authorization')
+    res.setHeader('vary', JSON_VARY)
     if (notModified(res.req, etag)) {
-      res.writeHead(304, { etag, 'cache-control': 'private, no-cache', vary: 'Cookie, Authorization' })
+      res.writeHead(304, headers)
       res.end()
       return
     }
+    writeJsonBody(res, status, payload, headers)
+    return
   }
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
-  res.end(payload)
+  writeJsonBody(res, status, payload, { vary: JSON_VARY })
 }
 
 function alertToken(req: IncomingMessage): string {
