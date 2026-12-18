@@ -2506,6 +2506,8 @@ let taskSkillPicker = null
 let taskProviderPicker = null
 let taskModelPicker = null
 let userRolePicker = null
+let taskStatusPicker = null
+let taskOwnerPicker = null
 let notificationFormatPicker = null
 let alertFormatPicker = null
 let alertActorPicker = null
@@ -3560,6 +3562,12 @@ function syncViewHash(view) {
   window.history.replaceState(null, '', next)
 }
 
+/** 状态/提交人筛选是程序赋值改的，不会触发 change，必须手动同步自绘外壳。 */
+function syncTaskFilterPickers() {
+  taskStatusPicker?.sync()
+  taskOwnerPicker?.sync()
+}
+
 function openTask(taskId) {
   state.selectedId = taskId
   state.taskSeq += 1
@@ -3571,6 +3579,7 @@ function openTask(taskId) {
   $('#status-filter').value = ''
   $('#owner-filter').value = ''
   $('#task-search').value = ''
+  syncTaskFilterPickers()
   switchView('tasks')
 }
 
@@ -3641,6 +3650,7 @@ function openOverviewStatus(status) {
   if (ownerFilter) ownerFilter.value = ''
   const taskSearch = $('#task-search')
   if (taskSearch) taskSearch.value = ''
+  syncTaskFilterPickers()
   void switchView('tasks')
 }
 
@@ -4136,6 +4146,8 @@ taskSkillPicker = setupSelectPicker('skill')
 taskProviderPicker = setupSelectPicker('task-provider')
 taskModelPicker = setupSelectPicker('task-model')
 setupSelectPicker('top-k')
+taskStatusPicker = setupSelectPicker('status-filter')
+taskOwnerPicker = setupSelectPicker('owner-filter')
 userRolePicker = setupSelectPicker('user-role')
 notificationFormatPicker = setupSelectPicker('notification-format')
 alertFormatPicker = setupSelectPicker('alert-format')
@@ -5942,6 +5954,7 @@ async function applyHashRoute() {
     $('#status-filter').value = ''
     $('#owner-filter').value = ''
     $('#task-search').value = ''
+    syncTaskFilterPickers()
     await switchView('tasks')
     return true
   }
@@ -6050,6 +6063,7 @@ async function boot() {
     .map((person) => `<option value="${esc(person.id)}">${esc(person.name)}</option>`)
     .join('')}`
   ownerFilter.value = state.owner
+  syncTaskFilterPickers()
   renderActors()
   if (state.features.auth && state.me?.mustChangePassword) {
     await switchView('settings')
