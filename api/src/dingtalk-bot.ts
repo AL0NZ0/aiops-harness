@@ -1,10 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { DWClient, TOPIC_ROBOT, type DWClientDownStream } from 'dingtalk-stream'
+import { PlatformError } from './errors.ts'
 import type { JsonDocBackend } from './json-doc.ts'
 import { log } from './log.ts'
+import { approvalDeepLink } from './notifications.ts'
 import { plaintextCodec, type SecretCodec } from './secret-box.ts'
 import type { Platform } from './platform.ts'
-import type { Task, TaskStatus } from './types.ts'
+import type { Store } from './store.ts'
+import type { Task, TaskNotificationRecord, TaskStatus } from './types.ts'
 
 /**
  * 钉钉单聊机器人：Stream 模式主动连钉钉，不需要公网回调地址。
@@ -18,6 +21,13 @@ const STAFF_ID = /^[A-Za-z0-9@._:-]{1,128}$/
 const APP_KEY = /^[A-Za-z0-9_-]{1,128}$/
 const BOT_ID = /^bot_[a-f0-9]{12}$/
 const NAME_MAX = 40
+const TERMINAL = new Set<TaskStatus>(['succeeded', 'failed', 'cancelled'])
+const ACCESS_TOKEN_URL = 'https://api.dingtalk.com/v1.0/oauth2/accessToken'
+const ROBOT_SEND_URL = 'https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend'
+const NOTIFY_POLL_MS = 3_000
+/** 单条消息上限；钉钉 msgParam 限制 15000 字节，3500 字符留足 JSON 转义余量。 */
+const MESSAGE_MAX_CHARS = 3_500
+const RESULT_MAX_CHARS = 3_000
 const STATUS_LABELS: Record<TaskStatus, string> = {
   queued: '排队',
   running: '执行中',
@@ -414,6 +424,8 @@ interface DingTalkIncomingMessage {
   senderStaffId?: string
   senderNick?: string
   sessionWebhook?: string
+  sessionWebhookExpiredTime?: number
+  robotCode?: string
   text?: { content?: string }
 }
 
@@ -430,11 +442,21 @@ interface DingTalkClientLike {
   socketCallBackResponse(messageId: string, result: unknown): void
 }
 
-type BotPlatform = Pick<Platform, 'createTask' | 'getTask' | 'requireActor'>
+type BotPlatform = Pick<Platform, 'createTask' | 'getTask' | 'listEvents' | 'requireActor'>
 
 export interface DingTalkBotManagerOptions {
   store: DingTalkBotStore
   platform: BotPlatform
+  /**
+   * 任务终态回推登记。生产环境传平台 Store，任务结束结果跨重启、跨主副本切换补发；
+   * 不传时只保存在本进程，供测试和单进程临时使用。
+   */
+  taskNotifications?: Pick<
+    Store,
+    'saveTaskNotification' | 'listPendingTaskNotifications' | 'markTaskNotificationSent' | 'markTaskNotificationApproval'
+  >
+  /** 平台对外地址，用于结果和审批深链；不传时不带链接。 */
+  publicUrl?: string
   isLeader: () => boolean
   /** 测试注入；默认 new DWClient。 */
   clientFactory?: (config: { clientId: string; clientSecret: string }) => DingTalkClientLike
@@ -448,6 +470,38 @@ const HELP = [
   '查询进度发送「状态 task_xxx」',
   '只读排查自动执行；变更会生成审批，请到平台网页处理，聊天里不能批准。',
 ].join('\n')
+
+function taskDeepLink(publicUrl: string | undefined, taskId: string): string | undefined {
+  if (!publicUrl) return undefined
+  return `${publicUrl.replace(/\/+$/, '')}/#/tasks/${encodeURIComponent(taskId)}`
+}
+
+/** 终态任务回推文本：带结果摘要和平台深链，超出钉钉消息上限的部分不硬塞。 */
+function formatTaskResult(task: Task, publicUrl?: string): string {
+  const label = STATUS_LABELS[task.status] ?? task.status
+  const lines = [`任务${label}：${task.title}`, `任务号：${task.id}`]
+  if (task.status === 'succeeded') {
+    const result = task.result || '任务完成'
+    lines.push(`结果：\n${truncate(result, RESULT_MAX_CHARS)}${result.length > RESULT_MAX_CHARS ? '\n…（结果较长，已截断）' : ''}`)
+  } else if (task.status === 'failed') {
+    const error = task.error || '未知错误'
+    lines.push(`错误：\n${truncate(error, RESULT_MAX_CHARS)}${error.length > RESULT_MAX_CHARS ? '\n…（错误较长，已截断）' : ''}`)
+  } else {
+    lines.push('任务已取消，未产生变更。')
+  }
+  const link = taskDeepLink(publicUrl, task.id)
+  if (link) lines.push(`查看任务：${link}`)
+  return lines.join('\n')
+}
+
+function formatApprovalNotice(task: Task, approvalId: string, tool: string | undefined, publicUrl?: string): string {
+  const lines = [`任务待审批：${task.title}`, `任务号：${task.id}`]
+  if (tool) lines.push(`变更工具：${tool}`)
+  const link = publicUrl ? approvalDeepLink(publicUrl, approvalId) : undefined
+  lines.push(link ? `请到平台处理审批：${link}` : '请到平台审批页处理。')
+  lines.push('审批必须登录平台操作，聊天里不能批准。')
+  return lines.join('\n')
+}
 
 interface BotRuntime {
   client: DingTalkClientLike
@@ -469,6 +523,20 @@ export class DingTalkBotManager {
   private loadError: string | undefined
   private readonly seen = new Map<string, number>()
   private readonly rates = new Map<string, number[]>()
+  /** 钉钉回调里的临时回复地址，只作为主动接口失败后的兜底，不落库。 */
+  private readonly webhooks = new Map<string, { url: string; expiresAt: number }>()
+  /** 没有注入共享 Store 时的进程内回推登记。 */
+  private readonly localNotifications = new Map<string, TaskNotificationRecord>()
+  /** 主动接口失败后的退避，避免每轮轮询都打钉钉。 */
+  private readonly notifyBackoff = new Map<string, { until: number; attempts: number }>()
+  /** 已发出但还没成功标记的记录；标记失败时避免下一轮重复发送。 */
+  private readonly delivered = new Set<string>()
+  /** 待审批提醒也是先发后标记；按任务记最新审批 id，避免标记失败时重复提醒。 */
+  private readonly approvalDelivered = new Map<string, string>()
+  /** accessToken 按 AppKey + Secret 摘要缓存；Secret 轮换后自然失效。 */
+  private readonly accessTokens = new Map<string, { token: string; expiresAt: number }>()
+  private notifyTimer?: ReturnType<typeof setInterval>
+  private notifyPolling = false
   private tail: Promise<unknown> = Promise.resolve()
   private readonly fetchImpl: FetchLike
   private readonly now: () => number
@@ -476,6 +544,11 @@ export class DingTalkBotManager {
   constructor(private readonly options: DingTalkBotManagerOptions) {
     this.fetchImpl = options.fetchImpl ?? fetch
     this.now = options.now ?? Date.now
+    // 启动即轮询：进程重启后还能补发上次没来得及发出的任务结果；非主副本只等待。
+    this.notifyTimer = setInterval(() => {
+      void this.pollTaskNotifications().catch((error) => log.warn('钉钉任务结果回推失败', { error }))
+    }, NOTIFY_POLL_MS)
+    this.notifyTimer.unref?.()
   }
 
   /** 读取共享配置并保证每个启用的机器人只有主副本持有一条连接；可重复调用。 */
@@ -505,6 +578,8 @@ export class DingTalkBotManager {
   }
 
   async stop(): Promise<void> {
+    if (this.notifyTimer) clearInterval(this.notifyTimer)
+    this.notifyTimer = undefined
     for (const id of [...this.runtimes.keys()]) this.stopClient(id)
     await this.tail.catch(() => undefined)
   }
@@ -542,13 +617,357 @@ export class DingTalkBotManager {
       return `任务创建失败：${errorMessage(error)}`
     }
     this.lastMessageAt.set(config.id, new Date(this.now()).toISOString())
+    await this.trackTask(config, staffId, task.id, message)
     log.info('dingtalk task created', { bot: config.id, appKey: mask(config.appKey), staffId, taskId: task.id })
     return [
       `任务已创建：${task.id}`,
       `状态：${STATUS_LABELS[task.status] ?? task.status}`,
       `标题：${task.title}`,
-      `完成后发送「状态 ${task.id}」查看结果。`,
+      `完成后我会把结果发给你；也可以发送「状态 ${task.id}」查看。`,
     ].join('\n')
+  }
+
+  /** 登记任务终态回推；登记失败不影响任务创建，用户仍可发送状态命令查询。 */
+  private async trackTask(
+    config: DingTalkBotConfig,
+    staffId: string,
+    taskId: string,
+    message: DingTalkIncomingMessage,
+  ): Promise<void> {
+    const now = this.now()
+    if (message.sessionWebhook) {
+      const expiresAt =
+        typeof message.sessionWebhookExpiredTime === 'number' && message.sessionWebhookExpiredTime > now
+          ? message.sessionWebhookExpiredTime
+          : now + 30 * 60_000
+      this.webhooks.set(taskId, { url: message.sessionWebhook, expiresAt })
+      this.pruneMap(this.webhooks, 200, now, (item) => item.expiresAt)
+    }
+    const record: TaskNotificationRecord = {
+      taskId,
+      channel: 'dingtalk',
+      botId: config.id,
+      recipientId: staffId,
+      ...(typeof message.robotCode === 'string' && message.robotCode ? { robotCode: message.robotCode } : {}),
+      createdAt: new Date(now).toISOString(),
+    }
+    try {
+      if (this.options.taskNotifications) await this.options.taskNotifications.saveTaskNotification(record)
+      else if (!this.localNotifications.has(taskId)) this.localNotifications.set(taskId, record)
+    } catch (error) {
+      log.warn('登记钉钉任务结果回推失败', { bot: config.id, taskId, error })
+    }
+  }
+
+  /**
+   * 主副本轮询未发送的回推登记。任务结束（成功/失败/取消）后用机器人主动接口发给发起人；
+   * 主动接口失败时，若 sessionWebhook 还在有效期内则兜底回复。发送成功才标记，失败退避重试。
+   */
+  async pollTaskNotifications(): Promise<void> {
+    if (!this.options.isLeader() || this.notifyPolling) return
+    this.notifyPolling = true
+    try {
+      const pending = await this.pendingNotifications(50)
+      for (const record of pending) {
+        const now = this.now()
+        if (this.delivered.has(record.taskId)) {
+          // 上一次已经发出，只是标记数据库失败；本轮只补标记，不重复发消息。
+          try {
+            await this.markNotified(record.taskId, now)
+            this.forget(record.taskId)
+          } catch (error) {
+            log.warn('补记钉钉任务结果发送状态失败', { taskId: record.taskId, error })
+          }
+          continue
+        }
+        const backoff = this.notifyBackoff.get(record.taskId)
+        if (backoff && backoff.until > now) continue
+        let config: DingTalkBotConfig | undefined
+        try {
+          config = await this.options.store.getConfig(record.botId)
+        } catch (error) {
+          log.warn('读取钉钉机器人配置失败，暂缓任务结果回推', { bot: record.botId, taskId: record.taskId, error })
+          this.backoff(record.taskId, now)
+          continue
+        }
+        if (!config || !config.enabled || !config.appSecret) {
+          // 机器人已删除或停用：不再发送，也不能让登记永远留着。
+          await this.discardNotification(record.taskId, now)
+          continue
+        }
+        let task: Task
+        try {
+          task = await this.options.platform.getTask(config.actorId, record.taskId)
+        } catch (error) {
+          if (error instanceof PlatformError && error.status === 404) {
+            await this.discardNotification(record.taskId, now)
+            continue
+          }
+          log.warn('读取任务失败，暂缓钉钉结果回推', { taskId: record.taskId, error })
+          this.backoff(record.taskId, now)
+          continue
+        }
+        if (task.status === 'awaiting_approval') {
+          let approval: { id: string; tool?: string } | undefined
+          try {
+            approval = await this.pendingApproval(config.actorId, task.id)
+          } catch (error) {
+            log.warn('读取任务审批信息失败，暂缓钉钉审批提醒', { taskId: task.id, error })
+            this.backoff(task.id, now)
+            continue
+          }
+          if (!approval || record.approvalNotifiedId === approval.id) continue
+          if (this.approvalDelivered.get(task.id) === approval.id) {
+            // 上一次已发出，只是标记失败；本轮只补标记。
+            try {
+              await this.markApprovalNotified(task.id, approval.id)
+              this.approvalDelivered.delete(task.id)
+            } catch (error) {
+              log.warn('补记钉钉审批提醒发送状态失败', { taskId: task.id, error })
+            }
+            continue
+          }
+          const content = formatApprovalNotice(task, approval.id, approval.tool, this.options.publicUrl)
+          try {
+            const via = await this.sendWithFallback(config, record, content)
+            await this.completeApprovalDelivery(record, approval.id, via)
+          } catch (error) {
+            this.backoff(task.id, now)
+            log.warn('钉钉审批提醒发送失败', { bot: record.botId, taskId: task.id, error })
+          }
+          continue
+        }
+        if (!TERMINAL.has(task.status)) continue
+        const content = formatTaskResult(task, this.options.publicUrl)
+        try {
+          const via = await this.sendWithFallback(config, record, content)
+          await this.completeDelivery(record, now, via === 'webhook' ? '钉钉任务结果已通过会话地址回推' : '钉钉任务结果已回推')
+        } catch (error) {
+          this.backoff(record.taskId, now)
+          log.warn('钉钉任务结果回推失败', { bot: record.botId, taskId: record.taskId, error })
+        }
+      }
+    } finally {
+      this.notifyPolling = false
+    }
+  }
+
+  private async pendingNotifications(limit: number): Promise<TaskNotificationRecord[]> {
+    if (this.options.taskNotifications) return this.options.taskNotifications.listPendingTaskNotifications(limit)
+    return [...this.localNotifications.values()]
+      .filter((record) => !record.notifiedAt)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.taskId.localeCompare(b.taskId))
+      .slice(0, limit)
+      .map((record) => ({ ...record }))
+  }
+
+  /** 从任务事件里找最近一次待审批的工具和审批号；状态确认后再发提醒。 */
+  private async pendingApproval(actorId: string, taskId: string): Promise<{ id: string; tool?: string } | undefined> {
+    const events = await this.options.platform.listEvents(actorId, taskId)
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]
+      if (!event || event.type !== 'approval.required') continue
+      const data = event.data as { approvalId?: unknown; tool?: unknown } | undefined
+      if (typeof data?.approvalId !== 'string' || !data.approvalId) return undefined
+      return {
+        id: data.approvalId,
+        ...(typeof data.tool === 'string' && data.tool ? { tool: data.tool } : {}),
+      }
+    }
+    return undefined
+  }
+
+  /** 先走机器人主动接口，失败再试本次会话的临时地址；两者都失败才抛错。 */
+  private async sendWithFallback(
+    config: DingTalkBotConfig,
+    record: TaskNotificationRecord,
+    content: string,
+  ): Promise<'robot' | 'webhook'> {
+    try {
+      await this.sendRobotText(config, record.robotCode ?? config.appKey, record.recipientId, content)
+      return 'robot'
+    } catch (error) {
+      const webhook = this.webhooks.get(record.taskId)
+      if (webhook && webhook.expiresAt > this.now()) {
+        try {
+          await this.sendWebhook(webhook.url, content)
+          return 'webhook'
+        } catch (fallbackError) {
+          log.warn('钉钉结果兜底回复失败', { taskId: record.taskId, error: fallbackError })
+        }
+      }
+      throw error
+    }
+  }
+
+  private async markApprovalNotified(taskId: string, approvalId: string): Promise<void> {
+    if (this.options.taskNotifications) {
+      await this.options.taskNotifications.markTaskNotificationApproval(taskId, approvalId)
+      return
+    }
+    const record = this.localNotifications.get(taskId)
+    if (record) record.approvalNotifiedId = approvalId
+  }
+
+  private async markNotified(taskId: string, now: number): Promise<void> {
+    const sentAt = new Date(now).toISOString()
+    if (this.options.taskNotifications) await this.options.taskNotifications.markTaskNotificationSent(taskId, sentAt)
+    else {
+      const record = this.localNotifications.get(taskId)
+      if (record) record.notifiedAt = sentAt
+    }
+  }
+
+  /** 主动发送 1:1 机器人消息；accessToken 失败或过期时清缓存重试一次。 */
+  private async sendRobotText(
+    config: DingTalkBotConfig,
+    robotCode: string,
+    staffId: string,
+    content: string,
+  ): Promise<void> {
+    let token = await this.accessToken(config, false)
+    for (let attempt = 0; ; attempt += 1) {
+      const response = await this.fetchImpl(ROBOT_SEND_URL, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-acs-dingtalk-access-token': token,
+        },
+        body: JSON.stringify({
+          robotCode,
+          userIds: [staffId],
+          msgKey: 'sampleText',
+          msgParam: JSON.stringify({ content: truncate(content, MESSAGE_MAX_CHARS) }),
+        }),
+        signal: AbortSignal.timeout(10_000),
+      })
+      if (!response.ok) {
+        const detail = await response.text().catch(() => '')
+        // 钉钉对无效 token 有时返回 400（invalidParameter.token.invalid），不能只在 401/403 时刷新。
+        const tokenProblem = response.status === 401 || response.status === 403 || /token/i.test(detail)
+        if (tokenProblem && attempt === 0) {
+          token = await this.accessToken(config, true)
+          continue
+        }
+        throw new Error(`钉钉主动消息 HTTP ${response.status}${detail ? `：${detail.slice(0, 200)}` : ''}`)
+      }
+      const body = (await response.json().catch(() => ({}))) as {
+        invalidStaffIdList?: unknown
+        flowControlledStaffIdList?: unknown
+      }
+      const invalid = Array.isArray(body.invalidStaffIdList) ? body.invalidStaffIdList : []
+      if (invalid.length > 0) {
+        // staffId 不在企业或应用可见范围内，重试也不会成功；记录后结束。
+        log.warn('钉钉主动消息接收人无效', { robotCode: mask(robotCode), recipients: invalid.length })
+      }
+      return
+    }
+  }
+
+  private async accessToken(config: DingTalkBotConfig, force: boolean): Promise<string> {
+    const cacheKey = createHash('sha256').update(`${config.appKey}\0${config.appSecret}`).digest('hex')
+    const now = this.now()
+    const cached = this.accessTokens.get(cacheKey)
+    if (!force && cached && cached.expiresAt > now) return cached.token
+    const response = await this.fetchImpl(ACCESS_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ appKey: config.appKey, appSecret: config.appSecret }),
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (!response.ok) throw new Error(`获取钉钉 accessToken HTTP ${response.status}`)
+    const body = (await response.json()) as { accessToken?: unknown; expireIn?: unknown }
+    if (typeof body.accessToken !== 'string' || !body.accessToken) throw new Error('钉钉 accessToken 响应缺少 accessToken')
+    const expireIn = typeof body.expireIn === 'number' && body.expireIn > 0 ? body.expireIn : 7200
+    this.accessTokens.set(cacheKey, { token: body.accessToken, expiresAt: now + Math.max(60, expireIn - 60) * 1000 })
+    this.pruneMap(this.accessTokens, 20, now, (item) => item.expiresAt)
+    return body.accessToken
+  }
+
+  private backoff(taskId: string, now: number): void {
+    const attempts = (this.notifyBackoff.get(taskId)?.attempts ?? 0) + 1
+    const delay = Math.min(5 * 60_000, 15_000 * 2 ** Math.min(attempts - 1, 5))
+    this.notifyBackoff.set(taskId, { until: now + delay, attempts })
+    this.pruneMap(this.notifyBackoff, 500, now, (item) => item.until)
+  }
+
+  /** 不再需要发送（机器人删除/停用、任务已不存在）：标记掉登记，标记失败下轮重试。 */
+  private async discardNotification(taskId: string, now: number): Promise<void> {
+    try {
+      await this.markNotified(taskId, now)
+      this.forget(taskId)
+    } catch (error) {
+      log.warn('清理钉钉任务结果登记失败', { taskId, error })
+    }
+  }
+
+  /**
+   * 消息已经发出：先记在进程内，再标记持久化登记。
+   * 标记失败时保留登记，下一轮只补标记，不重复发消息。
+   */
+  private async completeDelivery(record: TaskNotificationRecord, now: number, message: string): Promise<void> {
+    this.delivered.add(record.taskId)
+    this.pruneDelivered()
+    try {
+      await this.markNotified(record.taskId, now)
+    } catch (error) {
+      log.warn('钉钉结果已发送但标记失败，下一轮只补标记', { taskId: record.taskId, error })
+      return
+    }
+    this.forget(record.taskId)
+    log.info(message, { bot: record.botId, taskId: record.taskId })
+  }
+
+  /** 审批提醒已发出：先记进程内，再写去重标记；标记失败下一轮只补标记。 */
+  private async completeApprovalDelivery(
+    record: TaskNotificationRecord,
+    approvalId: string,
+    via: 'robot' | 'webhook',
+  ): Promise<void> {
+    this.approvalDelivered.set(record.taskId, approvalId)
+    try {
+      await this.markApprovalNotified(record.taskId, approvalId)
+    } catch (error) {
+      log.warn('钉钉审批提醒已发送但标记失败，下一轮只补标记', { taskId: record.taskId, error })
+      return
+    }
+    this.approvalDelivered.delete(record.taskId)
+    // 任务还没结束，不能 forget，否则结果回推的登记和退避状态会一起丢掉。
+    this.notifyBackoff.delete(record.taskId)
+    log.info(via === 'webhook' ? '钉钉审批提醒已通过会话地址发送' : '钉钉审批提醒已发送', {
+      bot: record.botId,
+      taskId: record.taskId,
+      approvalId,
+    })
+  }
+
+  private pruneDelivered(): void {
+    while (this.delivered.size > 500) {
+      const oldest = this.delivered.values().next().value
+      if (oldest === undefined) break
+      this.delivered.delete(oldest)
+    }
+  }
+
+  private forget(taskId: string): void {
+    this.webhooks.delete(taskId)
+    this.notifyBackoff.delete(taskId)
+    this.delivered.delete(taskId)
+    this.approvalDelivered.delete(taskId)
+    this.localNotifications.delete(taskId)
+  }
+
+  /** 清理超过上限的临时缓存；先移除已过期项，再按插入顺序淘汰最旧的。 */
+  private pruneMap<T>(map: Map<string, T>, max: number, now: number, expiresAt: (item: T) => number): void {
+    if (map.size <= max) return
+    for (const [key, item] of map) {
+      if (expiresAt(item) <= now) map.delete(key)
+    }
+    while (map.size > max) {
+      const oldest = map.keys().next().value
+      if (oldest === undefined) break
+      map.delete(oldest)
+    }
   }
 
   private async taskStatus(config: DingTalkBotConfig, taskId: string): Promise<string> {
@@ -563,13 +982,23 @@ export class DingTalkBotManager {
       `状态：${STATUS_LABELS[task.status] ?? task.status}`,
       `标题：${task.title}`,
     ]
+    const link = taskDeepLink(this.options.publicUrl, task.id)
     if (task.status === 'awaiting_approval') {
       lines.push('有变更等待审批，请到平台网页处理；聊天里不能批准。')
+      const approval = await this.pendingApproval(config.actorId, task.id).catch(() => undefined)
+      if (approval && this.options.publicUrl) {
+        lines.push(`审批链接：${approvalDeepLink(this.options.publicUrl, approval.id)}`)
+      }
     } else if (task.status === 'succeeded' && task.result) {
-      lines.push(`结果：\n${truncate(task.result, 1200)}`)
+      lines.push(
+        `结果：\n${truncate(task.result, RESULT_MAX_CHARS)}${task.result.length > RESULT_MAX_CHARS ? '\n…（结果较长，已截断）' : ''}`,
+      )
     } else if (task.status === 'failed' && task.error) {
-      lines.push(`错误：\n${truncate(task.error, 800)}`)
+      lines.push(
+        `错误：\n${truncate(task.error, RESULT_MAX_CHARS)}${task.error.length > RESULT_MAX_CHARS ? '\n…（错误较长，已截断）' : ''}`,
+      )
     }
+    if (link) lines.push(`查看任务：${link}`)
     return lines.join('\n')
   }
 
@@ -718,7 +1147,7 @@ export class DingTalkBotManager {
     const response = await this.fetchImpl(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ msgtype: 'text', text: { content: truncate(content, 1500) } }),
+      body: JSON.stringify({ msgtype: 'text', text: { content: truncate(content, MESSAGE_MAX_CHARS) } }),
       signal: AbortSignal.timeout(10_000),
     })
     if (!response.ok) throw new Error(`钉钉回复 HTTP ${response.status}`)

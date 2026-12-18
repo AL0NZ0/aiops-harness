@@ -217,6 +217,7 @@ const state = {
   overviewAt: 0,
   status: '',
   owner: '',
+  taskQuery: '',
   topK: 5,
   tasks: [],
   taskIndex: {},
@@ -1012,7 +1013,7 @@ function renderOverview() {
 }
 
 function renderTasks() {
-  const filtered = state.status || state.owner
+  const filtered = state.status || state.owner || state.taskQuery
   const html = state.tasks.length ? state.tasks.map((task) => `
     <button type="button" class="item ${task.id === state.selectedId ? 'active' : ''}" data-task="${esc(task.id)}">
       <strong>${esc(task.title)}</strong>
@@ -3344,6 +3345,7 @@ async function refresh(options = {}) {
       const query = new URLSearchParams()
       if (state.status) query.set('status', state.status)
       if (state.owner) query.set('ownerId', state.owner)
+      if (state.taskQuery) query.set('q', state.taskQuery)
       query.set('limit', String(state.taskPageSize))
       query.set('offset', String((state.taskPage - 1) * state.taskPageSize))
       const result = await api('GET', `/api/tasks?${query}`)
@@ -3563,9 +3565,12 @@ function openTask(taskId) {
   state.taskSeq += 1
   state.status = ''
   state.owner = ''
+  state.taskQuery = ''
   state.taskPage = 1
+  window.clearTimeout(taskSearchTimer)
   $('#status-filter').value = ''
   $('#owner-filter').value = ''
+  $('#task-search').value = ''
   switchView('tasks')
 }
 
@@ -3622,7 +3627,9 @@ function openOverviewView(view) {
 function openOverviewStatus(status) {
   state.status = status
   state.owner = ''
+  state.taskQuery = ''
   state.taskPage = 1
+  window.clearTimeout(taskSearchTimer)
   state.selectedId = ''
   state.task = null
   state.events = []
@@ -3632,6 +3639,8 @@ function openOverviewStatus(status) {
   if (statusFilter) statusFilter.value = status
   const ownerFilter = $('#owner-filter')
   if (ownerFilter) ownerFilter.value = ''
+  const taskSearch = $('#task-search')
+  if (taskSearch) taskSearch.value = ''
   void switchView('tasks')
 }
 
@@ -3748,6 +3757,24 @@ $('#owner-filter').addEventListener('change', (event) => {
   state.taskPage = 1
   void refresh()
 })
+
+let taskSearchTimer = 0
+
+function onTaskSearch(event) {
+  const value = event.target.value.trim()
+  window.clearTimeout(taskSearchTimer)
+  // 停止输入 300ms 后再查：每敲一个字都请求一次会反复全表搜索，还会和 5 秒轮询抢连接。
+  taskSearchTimer = window.setTimeout(() => {
+    if (value === state.taskQuery) return
+    state.taskQuery = value
+    state.taskPage = 1
+    void refresh({ force: true })
+  }, 300)
+}
+
+$('#task-search').addEventListener('input', onTaskSearch)
+// WebKit 点输入框里的清除按钮只保证触发 search 事件，和 input 各接一次；值没变时会被上面的判断忽略。
+$('#task-search').addEventListener('search', onTaskSearch)
 
 bindPagerEvents('#task-pager', 'task', {
   getPage: () => state.taskPage,
@@ -5909,7 +5936,12 @@ async function applyHashRoute() {
     state.selectedId = decodeURIComponent(taskMatch[1])
     state.status = ''
     state.owner = ''
+    state.taskQuery = ''
     state.taskPage = 1
+    window.clearTimeout(taskSearchTimer)
+    $('#status-filter').value = ''
+    $('#owner-filter').value = ''
+    $('#task-search').value = ''
     await switchView('tasks')
     return true
   }

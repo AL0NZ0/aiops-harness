@@ -51,6 +51,35 @@ test('只读命令白名单允许系统诊断，拒绝任意命令', () => {
   assert.deepEqual(parseReadCommand('cat /proc/loadavg'), ['cat', '/proc/loadavg'])
   assert.deepEqual(parseReadCommand('docker version'), ['docker', 'version'])
 
+  // GPU / PCI 只读诊断：查询模板必须按字段和格式校验，不能变成任意 nvidia-smi 参数。
+  assert.deepEqual(parseReadCommand('nvidia-smi'), ['nvidia-smi'])
+  assert.deepEqual(parseReadCommand('nvidia-smi -L'), ['nvidia-smi', '-L'])
+  assert.deepEqual(parseReadCommand('nvidia-smi -q'), ['nvidia-smi', '-q'])
+  assert.deepEqual(parseReadCommand('nvidia-smi topo -m'), ['nvidia-smi', 'topo', '-m'])
+  assert.deepEqual(parseReadCommand('nvidia-smi -i 2'), ['nvidia-smi', '-i', '2'])
+  assert.deepEqual(parseReadCommand('nvidia-smi -i 2 -q'), ['nvidia-smi', '-i', '2', '-q'])
+  assert.deepEqual(
+    parseReadCommand(
+      'nvidia-smi --query-gpu=index,name,serial,uuid,ecc.mode.current,ecc.errors.uncorrected.volatile.total,retired_pages.pending,memory.total,memory.used --format=csv',
+    ),
+    [
+      'nvidia-smi',
+      '--query-gpu=index,name,serial,uuid,ecc.mode.current,ecc.errors.uncorrected.volatile.total,retired_pages.pending,memory.total,memory.used',
+      '--format=csv',
+    ],
+  )
+  assert.deepEqual(
+    parseReadCommand('nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader -i 0'),
+    ['nvidia-smi', '--query-compute-apps=pid,process_name,used_memory', '--format=csv,noheader', '-i', '0'],
+  )
+  assert.deepEqual(parseReadCommand('lspci'), ['lspci'])
+  assert.deepEqual(parseReadCommand('lspci -nnk'), ['lspci', '-nnk'])
+  assert.deepEqual(parseReadCommand('lspci -nnk -s 0000:7e:00.0'), ['lspci', '-nnk', '-s', '0000:7e:00.0'])
+  assert.deepEqual(parseReadCommand('lspci -D -s 7e:00.0'), ['lspci', '-D', '-s', '7e:00.0'])
+  assert.deepEqual(parseReadCommand('cat /proc/driver/nvidia/gpus/0000:7e:00.0/information'), [
+    'cat', '/proc/driver/nvidia/gpus/0000:7e:00.0/information',
+  ])
+
   for (const command of [
     'rm -rf /',
     'sudo systemctl restart nginx',
@@ -65,6 +94,25 @@ test('只读命令白名单允许系统诊断，拒绝任意命令', () => {
     'journalctl -f',
     'journalctl -p err -n 501 --no-pager',
     'journalctl --vacuum-time=1s',
+    'nvidia-smi -r',
+    'nvidia-smi -pm 1',
+    'nvidia-smi --gpu-reset',
+    'nvidia-smi -i 2 --gpu-reset',
+    'sudo nvidia-smi',
+    'nvidia-smi -i 100 -q',
+    'nvidia-smi --query-gpu=index',
+    'nvidia-smi --query-gpu=index --format=json',
+    'nvidia-smi --query-gpu=index --format=csv --id=0',
+    'nvidia-smi --query-gpu=INDEX --format=csv',
+    'nvidia-smi --query-gpu=index --query-gpu=name --format=csv',
+    'nvidia-smi --query-gpu=index --format=csv | grep GPU',
+    'lspci -x',
+    'lspci -s 0000:7e:00',
+    'lspci -s 0000:7e:00.8',
+    'lspci -s 0000:7e:00.0 | grep NVIDIA',
+    'dmesg -c',
+    'cat /proc/driver/nvidia/params',
+    'cat /proc/driver/nvidia/gpus/../information',
   ]) {
     assert.throws(() => parseReadCommand(command), /白名单|不允许|固定模板/, command)
   }

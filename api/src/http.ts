@@ -9,6 +9,7 @@ import { Readable } from 'node:stream'
 import { promisify } from 'node:util'
 import { brotliCompress, constants as zlibConstants, createBrotliCompress, createGzip, gzip } from 'node:zlib'
 import { parseAssetWorkbook } from './asset-io.ts'
+import { TASK_SEARCH_MAX_CHARS } from './store.ts'
 import { AuthError, AuthService, hashToken, toPublicUser, type ApiKeyView } from './auth.ts'
 import type { ApiKeyRecord, ApiScope, SessionRecord, UserRecord } from './auth-store.ts'
 import { buildClientConfig, clientBaseUrl, type ClientConfig } from './client-config.ts'
@@ -1223,6 +1224,7 @@ async function listV1Tasks(ctx: Ctx): Promise<void> {
     {
       status: ctx.url.searchParams.get('status') ?? undefined,
       ownerId: ctx.url.searchParams.get('ownerId') ?? undefined,
+      q: readSearch(ctx),
       ...(requested === 'all' ? {} : { origin: requested }),
     },
     page,
@@ -1281,6 +1283,16 @@ function readPage(ctx: Ctx): { limit?: number; offset: number } {
   return { ...(limit !== undefined ? { limit } : {}), offset }
 }
 
+/** 任务搜索词：去首尾空白，空串等于不搜索；拆词和数量上限由存储层统一处理。 */
+function readSearch(ctx: Ctx): string | undefined {
+  const q = ctx.url.searchParams.get('q')?.trim()
+  if (!q) return undefined
+  if (q.length > TASK_SEARCH_MAX_CHARS) {
+    throw new PlatformError(`q 最多 ${TASK_SEARCH_MAX_CHARS} 个字符`, 400, 'bad_request')
+  }
+  return q
+}
+
 async function overview(ctx: Ctx): Promise<void> {
   sendJson(ctx.res, 200, await ctx.platform.overview(ctx.actorId))
 }
@@ -1292,6 +1304,7 @@ async function listTasks(ctx: Ctx): Promise<void> {
     {
       status: ctx.url.searchParams.get('status') ?? undefined,
       ownerId: ctx.url.searchParams.get('ownerId') ?? undefined,
+      q: readSearch(ctx),
     },
     page,
   )

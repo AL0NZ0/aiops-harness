@@ -36,7 +36,31 @@ export function counterValue(name: string, labels: Record<string, string> = {}):
 export function resetCounters(): void {
   counters.clear()
   httpHistograms.clear()
+  assetProbeRound = newRoundHistogram()
   loopDelay.reset()
+}
+
+/** 一轮资产探测的耗时直方图；用于判断资产规模增长后 10 分钟周期是否还够用。 */
+const ASSET_PROBE_BUCKETS_SECONDS = [1, 2.5, 5, 10, 20, 30, 60, 120, 300, 600, 1200]
+interface RoundHistogram {
+  buckets: number[]
+  sum: number
+  count: number
+}
+const newRoundHistogram = (): RoundHistogram => ({
+  buckets: ASSET_PROBE_BUCKETS_SECONDS.map(() => 0),
+  sum: 0,
+  count: 0,
+})
+let assetProbeRound = newRoundHistogram()
+
+export function observeAssetProbeRound(durationMs: number): void {
+  const seconds = Math.max(0, durationMs) / 1000
+  for (let index = 0; index < ASSET_PROBE_BUCKETS_SECONDS.length; index += 1) {
+    if (seconds <= ASSET_PROBE_BUCKETS_SECONDS[index]) assetProbeRound.buckets[index] += 1
+  }
+  assetProbeRound.sum += seconds
+  assetProbeRound.count += 1
 }
 
 interface MetricLine {
@@ -255,7 +279,24 @@ export async function renderMetrics(
       samples: [{ labels: counter.labels, value: counter.value }],
     })
   }
-  return [lines.map(renderLine).join('\n'), renderHttpHistograms()].filter(Boolean).join('\n') + '\n'
+  return [lines.map(renderLine).join('\n'), renderHttpHistograms(), renderAssetProbeHistogram()]
+    .filter(Boolean)
+    .join('\n') + '\n'
+}
+
+function renderAssetProbeHistogram(): string {
+  const name = 'aiops_asset_probe_round_duration_seconds'
+  const rows: string[] = [
+    `# HELP ${name} 一轮资产连接测试耗时（秒），含 TCP 预检和 SSH 登录`,
+    `# TYPE ${name} histogram`,
+  ]
+  for (let index = 0; index < ASSET_PROBE_BUCKETS_SECONDS.length; index += 1) {
+    rows.push(`${name}_bucket${renderLabels({ le: ASSET_PROBE_BUCKETS_SECONDS[index] })} ${assetProbeRound.buckets[index]}`)
+  }
+  rows.push(`${name}_bucket${renderLabels({ le: '+Inf' })} ${assetProbeRound.count}`)
+  rows.push(`${name}_sum ${assetProbeRound.sum}`)
+  rows.push(`${name}_count ${assetProbeRound.count}`)
+  return rows.join('\n')
 }
 
 function renderHttpHistograms(): string {
@@ -298,6 +339,8 @@ const COUNTER_HELP: Record<string, string> = {
   aiops_alert_hooks_total: '告警接入结果计数',
   aiops_task_queue_claims_total: '持久化任务队列领取结果计数',
   aiops_redis_fallback_total: 'Redis 不可用而降级到本机实现的次数',
+  aiops_asset_probe_assets_total: '资产连接测试结果按状态计数（每轮每资产一次）',
+  aiops_asset_probe_skipped_total: '上一轮未结束时被跳过的资产探测轮次',
 }
 
 function renderLine(metric: MetricLine): string {

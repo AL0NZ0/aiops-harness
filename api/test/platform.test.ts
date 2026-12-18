@@ -27,6 +27,7 @@ import { SecretBox } from '../src/secret-box.ts'
 import { VERSION } from '../src/version.ts'
 import { ToolBroker } from '../src/broker.ts'
 import { MemoryStore } from '../src/store.ts'
+import { counterValue } from '../src/metrics.ts'
 import { RedisCoordinator } from '../src/redis.ts'
 import { loadSkills } from '../src/skills.ts'
 import type { NotificationEvent } from '../src/notifications.ts'
@@ -69,6 +70,8 @@ async function boot(options: {
   workerEnabled?: boolean
   redis?: RedisCoordinator
   store?: MemoryStore
+  assetProbeConcurrency?: number
+  assetProbeTcpTimeoutMs?: number
 } = {}) {
   const world = {
     pods: [
@@ -129,6 +132,17 @@ async function boot(options: {
         )
       },
     },
+    {
+      name: 'demo.vm_series',
+      description: '测试用序列枚举，模拟无指标名选择器超过序列上限',
+      risk: 'read',
+      parameters: { type: 'object' },
+      async execute() {
+        throw new Error(
+          'unexpected response status code 422: {"status":"error","error":"cannot find metric names: error when searching for metricIDs in the current indexdb: the number of matching timeseries exceeds 30000"}',
+        )
+      },
+    },
   ]
   const assetProbes = new Map<string, AssetProbeResult>()
   const baseTools = [
@@ -161,6 +175,8 @@ async function boot(options: {
     assets,
     credentials,
     assetProbes,
+    ...(options.assetProbeConcurrency !== undefined ? { assetProbeConcurrency: options.assetProbeConcurrency } : {}),
+    ...(options.assetProbeTcpTimeoutMs !== undefined ? { assetProbeTcpTimeoutMs: options.assetProbeTcpTimeoutMs } : {}),
     store,
     tools: startup.tools,
     mcpErrors: startup.mcpErrors,
@@ -510,6 +526,51 @@ test('资产连接测试只对配置齐全的资产真实登录 SSH，缺配置�
     assert.equal(notifications.filter((event) => event.type === 'asset.connection_abnormal').length, 1)
   } finally {
     await probeServer.close()
+    await ctx.close()
+  }
+})
+
+test('资产探测先做 TCP 预检，不可达主机不用等满 SSH 超时', async () => {
+  const ctx = await boot({ assetProbeTcpTimeoutMs: 300 })
+  const fakeFingerprint = `SHA256:${Buffer.alloc(32, 9).toString('base64').replace(/=+$/, '')}`
+  try {
+    const created = await api(ctx.base, 'alice', 'POST', '/api/assets', {
+      name: 'probe-blackhole',
+      // TEST-NET-1：保留地址，正常网络不可达。
+      ip: '192.0.2.1',
+      sshPort: 22,
+      sshUser: 'tester',
+      sshPassword: 'probe-secret',
+    })
+    assert.equal(created.status, 200)
+    await ctx.assets.trustHostKey('probe-blackhole', fakeFingerprint)
+
+    const startedAt = Date.now()
+    const result = await ctx.platform.probeAssets(15_000)
+    const elapsed = Date.now() - startedAt
+    const probe = result.results.find((item) => item.name === 'probe-blackhole')
+    assert.equal(probe?.status, 'down')
+    assert.match(String(probe?.error), /^TCP 连接(超时|失败)/)
+    // 预检超时 300ms，远小于 15 秒 SSH 超时；宽松上限避免慢机器波动。
+    assert.ok(elapsed < 3_000, `TCP 预检没有提前失败，耗时 ${elapsed}ms`)
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('资产探测记录状态计数，上一轮未结束时跳过并计数', async () => {
+  const ctx = await boot()
+  try {
+    const skippedBefore = counterValue('aiops_asset_probe_skipped_total')
+    const running = ctx.platform.probeAssets(5_000)
+    const skipped = await ctx.platform.probeAssets(5_000)
+    assert.equal(skipped.skipped, true)
+    const result = await running
+    assert.equal(result.skipped, undefined)
+    assert.equal(counterValue('aiops_asset_probe_skipped_total'), skippedBefore + 1)
+    // 每个资产每轮记一次状态；演示资产没有 SSH 用户，归入 unknown。
+    assert.ok(counterValue('aiops_asset_probe_assets_total', { status: 'unknown' }) >= 1)
+  } finally {
     await ctx.close()
   }
 })
@@ -1568,6 +1629,45 @@ test('MetricsQL 字符串字面量错误会附带转义提示', async () => {
   }
 })
 
+test('VictoriaMetrics 序列数超限会附带收窄选择器提示', async () => {
+  const seen: ChatMessage[][] = []
+  let calls = 0
+  const model: ChatModel = {
+    async complete(input) {
+      seen.push(input.messages.map((message) => ({ ...message })))
+      calls += 1
+      if (calls === 1) {
+        return {
+          content: '',
+          toolCalls: [
+            {
+              id: 'call_vm_series',
+              type: 'function' as const,
+              function: { name: 'demo_vm_series', arguments: '{}' },
+            },
+          ],
+        }
+      }
+      return { content: '已收窄选择器', toolCalls: [] }
+    },
+  }
+  const ctx = await boot({ model })
+  try {
+    const created = await api(ctx.base, 'alice', 'POST', '/api/tasks', {
+      prompt: '枚举 10.51.19.50 的指标',
+    })
+    await ctx.platform.waitUntil(created.body.task.id, (item) => item.status === 'succeeded')
+    const toolMessage = seen[1]?.find((message) => message.role === 'tool')
+    const content = String(toolMessage?.content ?? '')
+    assert.ok(content.includes('the number of matching timeseries exceeds 30000'))
+    assert.ok(content.includes('VictoriaMetrics 序列上限提示'))
+    assert.ok(content.includes('指标名'))
+    assert.ok(content.includes('label_values'))
+  } finally {
+    await ctx.close()
+  }
+})
+
 test('模型 provider 选择会传给解析器，并在任务事件里留快照', async () => {
   const seen: Array<{ provider?: string; model?: string }> = []
   const ctx = await boot({
@@ -2277,6 +2377,66 @@ test('任务分页 total 在可见性过滤后统计，offset 越界返回空页
     assert.deepEqual(beyond.body.tasks, [])
     const carol = await api(ctx.base, 'carol', 'GET', '/api/tasks?limit=2')
     assert.equal(carol.body.total, 0)
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('任务搜索覆盖 ID、标题、内容、技能、提交人，多词 AND，越权结果不出现', async () => {
+  const ctx = await boot()
+  try {
+    const at = new Date(Date.UTC(2026, 0, 2, 0, 0)).toISOString()
+    const common = {
+      sessionId: 'local:search',
+      skill: 'k8s-troubleshooting',
+      status: 'succeeded' as const,
+      origin: 'web' as const,
+      createdAt: at,
+      updatedAt: at,
+    }
+    await ctx.store.saveTask({
+      ...common,
+      id: 'task_search_alpha',
+      ownerId: 'alice',
+      title: 'checkout-api 502 排查',
+      prompt: '排查 shop 命名空间的 checkout-api 502',
+      provider: 'qwen',
+      model: 'qwen3-max',
+    })
+    await ctx.store.saveTask({
+      ...common,
+      id: 'task_search_beta',
+      ownerId: 'bob',
+      title: '节点磁盘告警',
+      prompt: '排查 node-17 磁盘写满',
+      skill: 'monitoring-analysis',
+    })
+
+    const byId = await api(ctx.base, 'alice', 'GET', '/api/tasks?q=task_search_alpha')
+    assert.equal(byId.body.total, 1)
+    assert.deepEqual(byId.body.tasks.map((task: Task) => task.id), ['task_search_alpha'])
+
+    // 多词是 AND：两个词必须同时命中（可以落在不同字段），大小写不敏感。
+    const and = await api(ctx.base, 'alice', 'GET', '/api/tasks?q=CHECKOUT%20502')
+    assert.equal(and.body.total, 1)
+    const wrongAnd = await api(ctx.base, 'alice', 'GET', '/api/tasks?q=checkout%20Node-17')
+    assert.equal(wrongAnd.body.total, 0)
+
+    // prompt、skill、provider 都能搜；可见性仍然生效：alice 搜不到 bob 的任务。
+    assert.equal((await api(ctx.base, 'alice', 'GET', '/api/tasks?q=shop')).body.total, 1)
+    assert.equal((await api(ctx.base, 'alice', 'GET', '/api/tasks?q=monitoring-analysis')).body.total, 0)
+    assert.equal((await api(ctx.base, 'root', 'GET', '/api/tasks?q=monitoring-analysis')).body.total, 1)
+    assert.equal((await api(ctx.base, 'root', 'GET', '/api/tasks?q=qwen3-max')).body.total, 1)
+    assert.equal((await api(ctx.base, 'root', 'GET', '/api/tasks?q=bob')).body.total, 1)
+
+    // 状态筛选和搜索叠加。
+    const combined = await api(ctx.base, 'root', 'GET', '/api/tasks?q=node&status=failed')
+    assert.equal(combined.body.total, 0)
+
+    // 空白 q 等于不搜索，超长 q 直接 400。
+    assert.equal((await api(ctx.base, 'root', 'GET', '/api/tasks?q=%20%20')).body.total, 2)
+    const tooLong = await api(ctx.base, 'root', 'GET', `/api/tasks?q=${'a'.repeat(201)}`)
+    assert.equal(tooLong.status, 400)
   } finally {
     await ctx.close()
   }

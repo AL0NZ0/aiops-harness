@@ -19,6 +19,7 @@ import type {
   TaskRunnerRecord,
   TaskVisibility,
 } from './store.ts'
+import { taskSearchTerms } from './store.ts'
 import type { AssetProbeResult } from './asset-probe.ts'
 import { DocumentConflictError, MySqlDocumentBackend, type DocSnapshot, type JsonDocBackend } from './json-doc.ts'
 import { isTransientDbError } from './db-errors.ts'
@@ -31,6 +32,7 @@ import type {
   Role,
   Task,
   TaskEvent,
+  TaskNotificationRecord,
   TaskOrigin,
   TaskStatus,
   TaskUsage,
@@ -38,6 +40,23 @@ import type {
 
 /** 不传 limit 时用一个足够大的定值，保持 ORDER BY 稳定性。 */
 const ALL_ROWS = 4_294_967_295
+
+/**
+ * 任务搜索覆盖的列：固定白名单，列名直接拼进 SQL，新增字段要同步内存实现。
+ * 不搜 result/error（MEDIUMTEXT，全表扫描代价太高）。
+ */
+const TASK_SEARCH_COLUMNS = [
+  'id',
+  'title',
+  'prompt',
+  'skill',
+  'owner_id',
+  'origin',
+  'incident_id',
+  'alert_source_id',
+  'provider',
+  'model',
+] as const
 
 /**
  * 任务可见性 SQL 片段。列表和总览计数必须共用这段逻辑，
@@ -228,6 +247,12 @@ class MySqlBase implements StoreTx {
     if (query.origin) {
       where.push('origin = ?')
       params.push(query.origin)
+    }
+    // 每个词单独一组 OR：同一词可命中任一字段，词与词之间是 AND。
+    // 表用 utf8mb4_0900_ai_ci，LOCATE 本身就不区分大小写；用占位符传值，不做字符串拼接。
+    for (const term of taskSearchTerms(query.q)) {
+      where.push(`(${TASK_SEARCH_COLUMNS.map((column) => `LOCATE(?, COALESCE(${column}, '')) > 0`).join(' OR ')})`)
+      params.push(...TASK_SEARCH_COLUMNS.map(() => term))
     }
     const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
     const countRows = await this.rows(`SELECT COUNT(*) AS total FROM tasks ${clause}`, params)
@@ -649,6 +674,21 @@ export class MySqlStore extends MySqlBase implements Store, AuthStore {
         updated_at VARCHAR(32) NOT NULL
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
     `)
+    // 任务终态回推：机器人创建任务时登记，任务结束后由主副本发送并写 notified_at。
+    // 只存任务号、机器人、接收人 staffId 和 robotCode，不存通知正文。
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS task_notifications (
+        task_id VARCHAR(64) PRIMARY KEY,
+        channel VARCHAR(16) NOT NULL,
+        bot_id VARCHAR(64) NOT NULL,
+        recipient_id VARCHAR(128) NOT NULL,
+        robot_code VARCHAR(128) NULL,
+        created_at VARCHAR(32) NOT NULL,
+        notified_at VARCHAR(32) NULL,
+        approval_notified_id VARCHAR(64) NULL,
+        KEY idx_task_notifications_pending (notified_at, created_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+    `)
     // 任务执行实例心跳：主副本据此回收执行进程已经消失的 running/awaiting_approval 任务。
     // 只存实例号和心跳时间，不含任务内容；正常退出时删除，异常退出留给孤儿清理。
     await this.pool.query(`
@@ -756,6 +796,13 @@ export class MySqlStore extends MySqlBase implements Store, AuthStore {
             // 告警事件聚合：同一事件可能跨多个 webhook，事件号随任务落库便于展示和关闭。
             await this.ensureColumn('tasks', 'incident_id', 'VARCHAR(64) NULL')
             await this.ensureIndex('tasks', 'idx_tasks_incident', '(incident_id)')
+          },
+        },
+        {
+          version: 13,
+          run: async () => {
+            // 待审批提醒去重：记录已提醒过的审批 id，任务完成后仍由 notified_at 收口。
+            await this.ensureColumn('task_notifications', 'approval_notified_id', 'VARCHAR(64) NULL')
           },
         },
       ]
@@ -1232,11 +1279,53 @@ export class MySqlStore extends MySqlBase implements Store, AuthStore {
     const ids = rows.map((row) => String(row.id))
     if (ids.length === 0) return 0
     const marks = ids.map(() => '?').join(',')
-    for (const table of ['task_events', 'audit_records', 'approvals']) {
+    for (const table of ['task_events', 'audit_records', 'approvals', 'task_notifications']) {
       await this.run(`DELETE FROM ${table} WHERE task_id IN (${marks})`, ids)
     }
     const result = await this.run(`DELETE FROM tasks WHERE id IN (${marks})`, ids)
     return result.affectedRows
+  }
+
+  async saveTaskNotification(record: TaskNotificationRecord): Promise<void> {
+    await this.run(
+      `INSERT IGNORE INTO task_notifications
+        (task_id, channel, bot_id, recipient_id, robot_code, created_at, notified_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        record.taskId,
+        record.channel,
+        record.botId,
+        record.recipientId,
+        record.robotCode ?? null,
+        record.createdAt,
+        record.notifiedAt ?? null,
+      ],
+    )
+  }
+
+  async listPendingTaskNotifications(limit: number): Promise<TaskNotificationRecord[]> {
+    const rows = await this.rows(
+      `SELECT * FROM task_notifications
+       WHERE notified_at IS NULL
+       ORDER BY created_at ASC, task_id ASC
+       LIMIT ?`,
+      [Math.max(0, Math.floor(limit))],
+    )
+    return rows.map(taskNotificationOf)
+  }
+
+  async markTaskNotificationSent(taskId: string, sentAt: string): Promise<void> {
+    await this.run(
+      'UPDATE task_notifications SET notified_at = ? WHERE task_id = ? AND notified_at IS NULL',
+      [sentAt, taskId],
+    )
+  }
+
+  async markTaskNotificationApproval(taskId: string, approvalId: string): Promise<void> {
+    await this.run(
+      'UPDATE task_notifications SET approval_notified_id = ? WHERE task_id = ? AND notified_at IS NULL',
+      [approvalId, taskId],
+    )
   }
 
   async saveMcpSession(record: McpSessionRecord): Promise<void> {
@@ -1282,6 +1371,19 @@ export class MySqlStore extends MySqlBase implements Store, AuthStore {
 
   async close(): Promise<void> {
     await this.pool.end()
+  }
+}
+
+function taskNotificationOf(row: RowDataPacket): TaskNotificationRecord {
+  return {
+    taskId: String(row.task_id),
+    channel: String(row.channel) as TaskNotificationRecord['channel'],
+    botId: String(row.bot_id),
+    recipientId: String(row.recipient_id),
+    ...(row.robot_code ? { robotCode: String(row.robot_code) } : {}),
+    createdAt: String(row.created_at),
+    ...(row.notified_at ? { notifiedAt: String(row.notified_at) } : {}),
+    ...(row.approval_notified_id ? { approvalNotifiedId: String(row.approval_notified_id) } : {}),
   }
 }
 

@@ -9,6 +9,7 @@ description: 排查 Kubernetes 工作负载异常（CrashLoopBackOff、Pending�
 
 目标：先定位是哪个工作负载或节点、什么原因、影响多大，再用日志和监控确认。只报告工具实际返回的证据，不把「可能」写成结论。
 
+
 ## 排查顺序
 
 1. 明确对象和时间窗：namespace、工作负载名、Pod 名、现象开始时间。信息不全时用窄范围查询补，不要猜资源名。
@@ -29,7 +30,7 @@ description: 排查 Kubernetes 工作负载异常（CrashLoopBackOff、Pending�
    - 再在 `message` 里搜错误关键词；`@timestamp` 是 UTC，时间窗要和现象对齐。size 控制在 50–100。0 条命中先核对字段名（`host` 还是 `host_ip`）、时区和索引日期，不要直接下「没有日志」的结论。
 6. 监控联动（`mcp.vm.*`）：
    - 用 `query_range` 看 CPU、内存、重启次数、容器 throttling、节点压力，时间窗覆盖故障前后（15m/1h/6h）。
-   - 查询必须带指标名（如 `container_memory_working_set_bytes{namespace="...",pod="..."}`），并用 container/pod/node label 收窄；不要用 `{k8s_cluster="..."}`、`{namespace="..."}` 这种没有指标名的全量选择器，匹配超过 30 万条序列 VictoriaMetrics 会返回 422。想看有哪些指标或标签值，用 `mcp.vm.metrics` / `mcp.vm.label_values` / `mcp.vm.series`，不要用 `count by (__name__)` 做全量扫描。只引用明显异常的序列，写清数值和单位。
+   - 查询必须带指标名（如 `container_memory_working_set_bytes{namespace="...",pod="..."}`），并用 container/pod/node label 收窄；不要用 `{k8s_cluster="..."}`、`{namespace="..."}` 这种没有指标名的全量选择器。VictoriaMetrics 对无指标名选择器有硬上限：`query` / `query_range` 匹配超过 30 万条 unique series、`series` 接口匹配超过 3 万条序列都返回 422（`the number of matching timeseries exceeds 30000`）。`mcp.vm.series` 的 `match` 同样要带指标名，不要用 `{instance="..."}` 只按实例过滤；要枚举指标名用 `mcp.vm.metrics`，查标签值用 `mcp.vm.label_values`，不要用 `count by (__name__)` 做全量扫描。只引用明显异常的序列，写清数值和单位。
    - 正则里点号写成 `\\.`（如 `{instance=~".*17\\.(10|11|12)"}`）或用 `[.]`，不要写 `\.`；MetricsQL 双引号字符串按 Go 规则解析，写错会返回 `cannot parse string literal`。
 7. 不要为了「归属」额外调 `asset.get`：资产没登记不代表排查有问题，结论只写对象和证据。
 

@@ -193,6 +193,8 @@
         "summary": "列出任务",
         "parameters": [
           { "name": "status", "in": "query", "schema": { "type": "string" } },
+          { "name": "ownerId", "in": "query", "schema": { "type": "string" } },
+          { "name": "q", "in": "query", "schema": { "type": "string", "maxLength": 200 }, "description": "关键词搜索任务 ID、标题、prompt、技能、提交人、来源、告警源/事件 ID、provider/model；按空白拆词，多词 AND，最多 8 个词。" },
           { "name": "origin", "in": "query", "schema": { "type": "string", "enum": ["api", "dsh", "web", "all"], "default": "api" } },
           { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 200 } },
           { "name": "offset", "in": "query", "schema": { "type": "integer", "minimum": 0, "default": 0 } }

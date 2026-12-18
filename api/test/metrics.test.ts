@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { createServer } from '../src/http.ts'
 import {
   incCounter,
+  observeAssetProbeRound,
   observeHttpRequest,
   renderMetrics,
   resetCounters,
@@ -33,6 +34,9 @@ test('Prometheus 文本包含任务、审批、工具、MCP、连接池、事件
   incCounter('aiops_notifications_total', { result: 'sent', type: 'task.failed' }, 2)
   observeHttpRequest('GET', '/api/tasks/t1/events', 200, 42)
   observeHttpRequest('GET', '/api/tasks', 304, 5)
+  observeAssetProbeRound(4_200)
+  observeAssetProbeRound(90_000)
+  incCounter('aiops_asset_probe_assets_total', { status: 'up' }, 104)
   const text = await renderMetrics(fakePlatform(), undefined, Date.now() - 5_000)
   assert.match(text, /aiops_up 1/)
   assert.match(text, /aiops_uptime_seconds [5-9]/)
@@ -70,6 +74,13 @@ test('Prometheus 文本包含任务、审批、工具、MCP、连接池、事件
     text,
     /aiops_http_request_duration_seconds_count\{method="GET",path="\/api\/tasks",status="304"\} 1/,
   )
+  assert.match(text, /# TYPE aiops_asset_probe_round_duration_seconds histogram/)
+  assert.match(text, /aiops_asset_probe_round_duration_seconds_bucket\{le="5"\} 1/)
+  assert.match(text, /aiops_asset_probe_round_duration_seconds_bucket\{le="120"\} 2/)
+  assert.match(text, /aiops_asset_probe_round_duration_seconds_bucket\{le="\+Inf"\} 2/)
+  assert.match(text, /aiops_asset_probe_round_duration_seconds_count 2/)
+  assert.match(text, /aiops_asset_probe_round_duration_seconds_sum 94\.2/)
+  assert.match(text, /aiops_asset_probe_assets_total\{status="up"\} 104/)
 })
 
 test('存储层按状态聚合任务和审批', async () => {

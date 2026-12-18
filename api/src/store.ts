@@ -1,6 +1,6 @@
 import type { AssetProbeResult } from './asset-probe.ts'
 import { MemoryAuthStore } from './auth-store.ts'
-import type { Approval, AuditRecord, Task, TaskEvent } from './types.ts'
+import type { Approval, AuditRecord, Task, TaskEvent, TaskNotificationRecord } from './types.ts'
 
 export type ApprovalDecision = 'approved' | 'rejected'
 
@@ -12,6 +12,8 @@ export interface TaskQuery {
   status?: string
   ownerId?: string
   origin?: string
+  /** 自由文本搜索：按空白拆词，每个词都要命中至少一个字段（AND），字段之间是 OR。 */
+  q?: string
   actorId?: string
   seeAll?: boolean
   approver?: boolean
@@ -21,6 +23,51 @@ export interface TaskQuery {
 
 /** 任务可见性过滤；概览和列表必须使用同一套规则，不能把别人的任务数漏出去。 */
 export type TaskVisibility = Pick<TaskQuery, 'actorId' | 'seeAll' | 'approver'>
+
+/** 搜索词上限：太长或词太多会变成全表扫描的负担，前端同步限制 200 字符。 */
+export const TASK_SEARCH_MAX_CHARS = 200
+export const TASK_SEARCH_MAX_TERMS = 8
+
+/**
+ * 把搜索串拆成小写词：同一段空白算一个分隔符，重复词去掉，最多 8 个。
+ * 多词是 AND 语义（页面输入「shop 502」表示两个词都要出现），单词内部不做分词。
+ */
+export function taskSearchTerms(q: string | undefined): string[] {
+  if (!q) return []
+  const seen = new Set<string>()
+  const terms: string[] = []
+  for (const term of q.toLowerCase().split(/\s+/)) {
+    if (!term || seen.has(term)) continue
+    seen.add(term)
+    terms.push(term)
+    if (terms.length >= TASK_SEARCH_MAX_TERMS) break
+  }
+  return terms
+}
+
+/** 可搜索字段与顺序保持一致；结果和错误不参与搜索，避免对 MEDIUMTEXT 做全表扫描。 */
+const TASK_SEARCH_TEXT = (task: Task): string =>
+  [
+    task.id,
+    task.title,
+    task.prompt,
+    task.skill,
+    task.ownerId,
+    task.origin,
+    task.alertSourceId,
+    task.incidentId,
+    task.provider,
+    task.model,
+  ]
+    .filter((value): value is string => typeof value === 'string' && value !== '')
+    .join('\n')
+    .toLowerCase()
+
+function taskMatchesSearch(task: Task, terms: string[]): boolean {
+  if (terms.length === 0) return true
+  const text = TASK_SEARCH_TEXT(task)
+  return terms.every((term) => text.includes(term))
+}
 
 export interface ApprovalQuery {
   status?: string
@@ -105,6 +152,15 @@ export interface Store extends StoreTx {
   pruneTaskRunnersBefore(cutoff: string): Promise<number>
   /** 回收孤儿任务用：只取平台本地执行中的任务，不拉整表。 */
   listActiveRunnerTasks(): Promise<Task[]>
+  /**
+   * 任务终态回推登记：机器人创建任务时写入，主副本轮询未发送记录，成功后标记。
+   * 只存 botId/staffId 和任务号，不含消息正文。
+   */
+  saveTaskNotification(record: TaskNotificationRecord): Promise<void>
+  listPendingTaskNotifications(limit: number): Promise<TaskNotificationRecord[]>
+  markTaskNotificationSent(taskId: string, sentAt: string): Promise<void>
+  /** 待审批提醒按审批 id 去重；同一任务后续产生新审批时再次提醒。 */
+  markTaskNotificationApproval(taskId: string, approvalId: string): Promise<void>
   /** /mcp 会话：落库的只有任务上下文和最后活跃时间，任意副本都能接续。 */
   saveMcpSession(record: McpSessionRecord): Promise<void>
   getMcpSession(id: string): Promise<McpSessionRecord | undefined>
@@ -165,6 +221,7 @@ export class MemoryStore extends MemoryAuthStore implements Store {
   private audits: AuditRecord[] = []
   private locks = new Set<string>()
   private mcpSessions = new Map<string, McpSessionRecord>()
+  private taskNotifications = new Map<string, TaskNotificationRecord>()
   private taskRunners = new Map<string, TaskRunnerRecord>()
   private leases = new Map<string, { owner: string; expiresAt: number }>()
   private assetProbes = new Map<string, AssetProbeResult>()
@@ -231,6 +288,33 @@ export class MemoryStore extends MemoryAuthStore implements Store {
           (task.status === 'running' || task.status === 'awaiting_approval'),
       )
       .map((task) => structuredClone(task))
+  }
+
+  async saveTaskNotification(record: TaskNotificationRecord): Promise<void> {
+    if (this.taskNotifications.has(record.taskId)) return
+    this.taskNotifications.set(record.taskId, structuredClone(record))
+  }
+
+  async listPendingTaskNotifications(limit: number): Promise<TaskNotificationRecord[]> {
+    return [...this.taskNotifications.values()]
+      .filter((record) => !record.notifiedAt)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.taskId.localeCompare(b.taskId))
+      .slice(0, Math.max(0, limit))
+      .map((record) => structuredClone(record))
+  }
+
+  async markTaskNotificationSent(taskId: string, sentAt: string): Promise<void> {
+    const record = this.taskNotifications.get(taskId)
+    if (!record || record.notifiedAt) return
+    record.notifiedAt = sentAt
+    this.taskNotifications.set(taskId, record)
+  }
+
+  async markTaskNotificationApproval(taskId: string, approvalId: string): Promise<void> {
+    const record = this.taskNotifications.get(taskId)
+    if (!record || record.notifiedAt) return
+    record.approvalNotifiedId = approvalId
+    this.taskNotifications.set(taskId, record)
   }
 
   async saveMcpSession(record: McpSessionRecord): Promise<void> {
@@ -373,10 +457,12 @@ export class MemoryStore extends MemoryAuthStore implements Store {
 
   async queryTasks(query: TaskQuery): Promise<QueryPage<Task>> {
     const approvalTaskIds = new Set([...this.approvals.values()].map((approval) => approval.taskId))
+    const terms = taskSearchTerms(query.q)
     const filtered = [...this.tasks.values()].filter((task) => {
       if (query.status && task.status !== query.status) return false
       if (query.ownerId && task.ownerId !== query.ownerId) return false
       if (query.origin && task.origin !== query.origin) return false
+      if (!taskMatchesSearch(task, terms)) return false
       if (query.seeAll) return true
       if (!query.actorId) return false
       if (task.ownerId === query.actorId) return true
@@ -451,6 +537,7 @@ export class MemoryStore extends MemoryAuthStore implements Store {
     )
     if (ids.size === 0) return 0
     for (const id of ids) this.tasks.delete(id)
+    for (const id of ids) this.taskNotifications.delete(id)
     this.events = this.events.filter((event) => !ids.has(event.taskId))
     this.audits = this.audits.filter((audit) => !ids.has(audit.taskId))
     for (const [id, approval] of this.approvals) {

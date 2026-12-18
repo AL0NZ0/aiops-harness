@@ -16,7 +16,8 @@ import { createServer } from '../src/http.ts'
 import { FileJsonDocBackend } from '../src/json-doc.ts'
 import type { Platform } from '../src/platform.ts'
 import { SecretBox } from '../src/secret-box.ts'
-import type { Actor, Task } from '../src/types.ts'
+import { MemoryStore } from '../src/store.ts'
+import type { Actor, Task, TaskEvent, TaskStatus } from '../src/types.ts'
 
 const KEY = Buffer.alloc(32, 33).toString('base64')
 
@@ -165,7 +166,11 @@ function manager(options: {
   allowLeader?: boolean
   createTask?: (actorId: string, input: { prompt: string }) => Promise<Task>
   getTask?: (actorId: string, id: string) => Promise<Task>
+  listEvents?: (actorId: string, id: string) => Promise<TaskEvent[]>
   clientFactory?: DingTalkBotManagerOptions['clientFactory']
+  taskNotifications?: MemoryStore
+  fetchImpl?: FetchLike
+  publicUrl?: string
   now?: () => number
 }) {
   const store = new DingTalkBotStore(new FileJsonDocBackend(null), SecretBox.fromKey(KEY))
@@ -181,10 +186,17 @@ function manager(options: {
         if (options.getTask) return options.getTask(actorId, id)
         return fakeTask({ id })
       },
+      listEvents: async (actorId: string, id: string) => {
+        if (options.listEvents) return options.listEvents(actorId, id)
+        return []
+      },
       requireActor: () => ({ id: 'alice', name: 'Alice', roles: ['operator'] }),
     } as never,
     isLeader: () => options.allowLeader ?? true,
     ...(options.clientFactory ? { clientFactory: options.clientFactory } : {}),
+    ...(options.taskNotifications ? { taskNotifications: options.taskNotifications } : {}),
+    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}),
     ...(options.now ? { now: options.now } : {}),
   })
   return { store, bot, created }
@@ -316,6 +328,177 @@ test('钉钉管理器：非主副本只报告 standby，不建立连接', async 
     running: false,
     connected: false,
   })
+})
+
+test('钉钉任务结果：任务结束后主动发给发起人，发送成功才清登记', async () => {
+  const notifications = new MemoryStore()
+  let status: TaskStatus = 'running'
+  let result: string | undefined
+  const calls: Array<{ url: string; init?: RequestInit }> = []
+  const fetchImpl: FetchLike = async (input, init) => {
+    const url = String(input)
+    calls.push({ url, init })
+    if (url === 'https://api.dingtalk.com/v1.0/oauth2/accessToken') {
+      return new Response(JSON.stringify({ accessToken: 'ding-token', expireIn: 7200 }), { status: 200 })
+    }
+    if (url === 'https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend') {
+      return new Response(JSON.stringify({ processQueryKey: 'query-1' }), { status: 200 })
+    }
+    throw new Error(`unexpected fetch ${url}`)
+  }
+  const { store, bot } = manager({
+    taskNotifications: notifications,
+    fetchImpl,
+    getTask: async () => fakeTask({ status, result }),
+  })
+  const saved = await store.create(INPUT)
+  const config = await store.getConfig(saved.id)
+  assert.ok(config)
+  const reply = await bot.handleBotMessage(config, {
+    msgtype: 'text',
+    conversationType: '1',
+    senderStaffId: 'staff-1',
+    robotCode: 'robot-abc',
+    text: { content: '排查 checkout-api' },
+  })
+  assert.match(String(reply), /完成后我会把结果发给你/)
+  assert.equal((await notifications.listPendingTaskNotifications(10)).length, 1)
+
+  // 运行中不发；结束后一轮内推送给发起人。
+  await bot.pollTaskNotifications()
+  assert.equal(calls.length, 0)
+  status = 'succeeded'
+  result = '根因是镜像拉取失败'
+  await bot.pollTaskNotifications()
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0]?.url, 'https://api.dingtalk.com/v1.0/oauth2/accessToken')
+  const send = calls[1]
+  assert.equal(send?.url, 'https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend')
+  const headers = new Headers(send?.init?.headers)
+  assert.equal(headers.get('x-acs-dingtalk-access-token'), 'ding-token')
+  const body = JSON.parse(String(send?.init?.body)) as {
+    robotCode: string
+    userIds: string[]
+    msgKey: string
+    msgParam: string
+  }
+  assert.equal(body.robotCode, 'robot-abc')
+  assert.deepEqual(body.userIds, ['staff-1'])
+  assert.equal(body.msgKey, 'sampleText')
+  assert.match(body.msgParam, /根因是镜像拉取失败/)
+  assert.equal((await notifications.listPendingTaskNotifications(10)).length, 0)
+  await bot.stop()
+})
+
+test('钉钉任务：待审批提醒一次并带审批链接，长结果截断后仍带任务链接', async () => {
+  const notifications = new MemoryStore()
+  let status: TaskStatus = 'awaiting_approval'
+  let result: string | undefined
+  const contents: string[] = []
+  const fetchImpl: FetchLike = async (input, init) => {
+    const url = String(input)
+    if (url === 'https://api.dingtalk.com/v1.0/oauth2/accessToken') {
+      return new Response(JSON.stringify({ accessToken: 'ding-token', expireIn: 7200 }), { status: 200 })
+    }
+    if (url === 'https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend') {
+      const body = JSON.parse(String(init?.body)) as { msgParam: string }
+      contents.push((JSON.parse(body.msgParam) as { content: string }).content)
+      return new Response(JSON.stringify({ processQueryKey: 'query-1' }), { status: 200 })
+    }
+    throw new Error(`unexpected fetch ${url}`)
+  }
+  const { store, bot } = manager({
+    taskNotifications: notifications,
+    fetchImpl,
+    publicUrl: 'https://aiops.example.com/',
+    getTask: async () => fakeTask({ status, result }),
+    listEvents: async () => status === 'awaiting_approval'
+      ? [{
+          id: 'evt_1',
+          taskId: 'task_abc',
+          type: 'approval.required',
+          at: new Date().toISOString(),
+          data: { approvalId: 'appr_1', tool: 'k8s.scale' },
+        }]
+      : [],
+  })
+  const saved = await store.create(INPUT)
+  const config = await store.getConfig(saved.id)
+  assert.ok(config)
+  await bot.handleBotMessage(config, {
+    msgtype: 'text',
+    conversationType: '1',
+    senderStaffId: 'staff-1',
+    text: { content: '扩容 checkout-api' },
+  })
+
+  await bot.pollTaskNotifications()
+  assert.equal(contents.length, 1)
+  assert.match(contents[0] ?? '', /任务待审批/)
+  assert.match(contents[0] ?? '', /k8s\.scale/)
+  assert.match(contents[0] ?? '', /https:\/\/aiops\.example\.com\/#\/approvals\/appr_1/)
+  assert.match(contents[0] ?? '', /聊天里不能批准/)
+  assert.equal((await notifications.listPendingTaskNotifications(10))[0]?.approvalNotifiedId, 'appr_1')
+
+  // 同一个审批不重复提醒。
+  await bot.pollTaskNotifications()
+  assert.equal(contents.length, 1)
+
+  status = 'succeeded'
+  result = 'x'.repeat(5_000)
+  await bot.pollTaskNotifications()
+  assert.equal(contents.length, 2)
+  assert.match(contents[1] ?? '', /已截断/)
+  assert.match(contents[1] ?? '', /https:\/\/aiops\.example\.com\/#\/tasks\/task_abc/)
+  assert.ok((contents[1] ?? '').length <= 3_500)
+  assert.equal((await notifications.listPendingTaskNotifications(10)).length, 0)
+  await bot.stop()
+})
+
+test('钉钉任务结果：主动接口失败时用 sessionWebhook 兜底', async () => {
+  const notifications = new MemoryStore()
+  const urls: string[] = []
+  const fetchImpl: FetchLike = async (input) => {
+    const url = String(input)
+    urls.push(url)
+    if (url === 'https://api.dingtalk.com/v1.0/oauth2/accessToken') {
+      return new Response(JSON.stringify({ accessToken: 'ding-token', expireIn: 7200 }), { status: 200 })
+    }
+    if (url === 'https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend') {
+      return new Response('permission denied', { status: 403 })
+    }
+    if (url.startsWith('https://oapi.dingtalk.com/robot/sendBySession')) {
+      return new Response(JSON.stringify({ errcode: 0 }), { status: 200 })
+    }
+    throw new Error(`unexpected fetch ${url}`)
+  }
+  const { store, bot } = manager({
+    taskNotifications: notifications,
+    fetchImpl,
+    getTask: async () => fakeTask({ status: 'failed', error: '模型超时' }),
+  })
+  const saved = await store.create(INPUT)
+  const config = await store.getConfig(saved.id)
+  assert.ok(config)
+  await bot.handleBotMessage(config, {
+    msgtype: 'text',
+    conversationType: '1',
+    senderStaffId: 'staff-1',
+    sessionWebhook: 'https://oapi.dingtalk.com/robot/sendBySession?session=abc',
+    sessionWebhookExpiredTime: Date.now() + 60_000,
+    text: { content: '排查 checkout-api' },
+  })
+  await bot.pollTaskNotifications()
+  // accessToken 被 403 判定失效后会再取一次，然后才走兜底。
+  assert.deepEqual(urls, [
+    'https://api.dingtalk.com/v1.0/oauth2/accessToken',
+    'https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend',
+    'https://api.dingtalk.com/v1.0/oauth2/accessToken',
+    'https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend',
+    'https://oapi.dingtalk.com/robot/sendBySession?session=abc',
+  ])
+  assert.equal((await notifications.listPendingTaskNotifications(10)).length, 0)
+  await bot.stop()
 })
 
 test('钉钉凭据探测：成功和失败都返回结果，不抛异常', async () => {

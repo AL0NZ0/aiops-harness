@@ -68,6 +68,23 @@ export interface TaskEvent {
   data: unknown
 }
 
+/**
+ * 任务终态回推登记。机器人发起任务时落库，任务结束时由主副本发送结果，
+ * 发送成功才写 notifiedAt；进程重启或主副本切换后仍能补发未完成的通知。
+ */
+export interface TaskNotificationRecord {
+  taskId: string
+  channel: 'dingtalk'
+  botId: string
+  recipientId: string
+  /** 钉钉回调里的 robotCode；旧消息没有时回退到机器人 AppKey。 */
+  robotCode?: string
+  createdAt: string
+  notifiedAt?: string
+  /** 已经提醒过的待审批 id；同一任务后续产生新审批时再提醒一次。 */
+  approvalNotifiedId?: string
+}
+
 export interface Approval {
   id: string
   taskId: string

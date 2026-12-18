@@ -335,3 +335,63 @@ test(
     }
   },
 )
+
+test(
+  'MySQL 任务搜索多词 AND、大小写不敏感，NULL 列不参与命中但不出错',
+  { skip: config ? false : '未设置 AIOPS_DB_*，跳过 MySQL 集成测试' },
+  async () => {
+    assert.ok(config)
+    const store = new MySqlStore(config)
+    const stamp = Date.now().toString(36)
+    const firstId = `task_search_${stamp}_a`
+    const secondId = `task_search_${stamp}_b`
+    try {
+      await store.init()
+      const now = new Date().toISOString()
+      await store.saveTask({
+        id: firstId,
+        sessionId: `test:${firstId}`,
+        ownerId: 'alice',
+        title: `Checkout-API 502 ${stamp}`,
+        prompt: '排查 shop 命名空间的 checkout-api',
+        skill: 'k8s-troubleshooting',
+        status: 'succeeded',
+        origin: 'web',
+        createdAt: now,
+        updatedAt: now,
+      })
+      await store.saveTask({
+        id: secondId,
+        sessionId: `test:${secondId}`,
+        ownerId: 'bob',
+        title: '磁盘告警',
+        prompt: '排查 node-17 磁盘写满',
+        skill: 'monitoring-analysis',
+        status: 'failed',
+        createdAt: now,
+        updatedAt: now,
+      })
+
+      const and = await store.queryTasks({ seeAll: true, q: `${stamp} checkout`, limit: 50 })
+      assert.deepEqual(and.items.map((task) => task.id), [firstId])
+      assert.equal(and.total, 1)
+      // 大小写不敏感；NULL 的 origin / incident_id 等列按空串处理，不报错。
+      const upper = await store.queryTasks({ seeAll: true, q: `${stamp} NODE-17`, limit: 50 })
+      assert.deepEqual(upper.items.map((task) => task.id), [secondId])
+      // 少一个词就不命中，证明是 AND 而不是 OR。
+      assert.equal((await store.queryTasks({ seeAll: true, q: `${stamp} node-17 checkout`, limit: 50 })).total, 0)
+      // 分页和 total 一起过滤。
+      const page = await store.queryTasks({ seeAll: true, q: stamp, limit: 1, offset: 0 })
+      assert.equal(page.total, 2)
+      assert.equal(page.items.length, 1)
+    } finally {
+      const conn = await createConnection(config)
+      try {
+        await conn.query('DELETE FROM tasks WHERE id IN (?, ?)', [firstId, secondId])
+      } finally {
+        await conn.end()
+      }
+      await store.close().catch(() => undefined)
+    }
+  },
+)

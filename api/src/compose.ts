@@ -251,6 +251,9 @@ export async function compose(
   const runnerStaleMs = Number(process.env.AIOPS_RUNNER_STALE_MS ?? 60_000)
   // 优雅退出等待任务自然结束的时间；超时后中止并标失败。
   const taskDrainMs = Number(process.env.AIOPS_TASK_DRAIN_MS ?? 15_000)
+  // 资产探测并发和 TCP 预检超时：资产变多时调大并发，预检 0 关闭（直接走 SSH）。
+  const assetProbeConcurrency = Number(process.env.AIOPS_ASSET_PROBE_CONCURRENCY ?? 8)
+  const assetProbeTcpTimeoutMs = Number(process.env.AIOPS_ASSET_PROBE_TCP_MS ?? 3_000)
   // 后台选主：资产探测、健康事件和通知去重只由主副本产生。
   const leader = new LeaderElector(
     store,
@@ -267,6 +270,8 @@ export async function compose(
     assets,
     credentials,
     assetProbes,
+    ...(Number.isFinite(assetProbeConcurrency) ? { assetProbeConcurrency } : {}),
+    ...(Number.isFinite(assetProbeTcpTimeoutMs) ? { assetProbeTcpTimeoutMs } : {}),
     store,
     rebuildTools: buildTools,
     buildServerTools,
@@ -308,6 +313,8 @@ export async function compose(
   const dingtalkBotManager = new DingTalkBotManager({
     store: dingtalkBot,
     platform,
+    taskNotifications: store,
+    publicUrl,
     isLeader: () => leader.isLeader(),
   })
   const syncDingTalk = (): void => {
@@ -446,14 +453,23 @@ export async function compose(
   const probeEnv = Number(process.env.AIOPS_ASSET_PROBE_MS ?? 600_000)
   const assetProbeMs = Number.isFinite(probeEnv) && probeEnv > 0 ? Math.max(60_000, probeEnv) : 0
   if (assetProbeMs > 0) {
-    const probe = (): void => {
+    const probe = (): boolean => {
       // 只有主副本发起真实 SSH，结果落库后其他副本按 10 秒周期读取。
-      if (!leader.isLeader()) return
+      if (!leader.isLeader()) return false
       void platform.probeAssets().catch((error) => log.warn('资产连接测试失败', { error }))
+      return true
     }
-    const first = setTimeout(probe, 15_000)
-    first.unref?.()
-    const timer = setInterval(probe, assetProbeMs)
+    // 重启后旧租约可能还没过期（TTL 30 秒），15 秒时不一定已经是主副本；
+    // 前 5 分钟每 15 秒补一次，拿到主身份就立刻跑首轮，不用等满 10 分钟周期。
+    let attempts = 0
+    const bootstrap = setInterval(() => {
+      attempts += 1
+      if (probe() || attempts >= 20) clearInterval(bootstrap)
+    }, 15_000)
+    bootstrap.unref?.()
+    const timer = setInterval(() => {
+      probe()
+    }, assetProbeMs)
     timer.unref?.()
   }
   const host = process.env.AIOPS_HOST || text(config.host ?? '127.0.0.1', 'host')

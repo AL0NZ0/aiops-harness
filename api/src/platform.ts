@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { connect as netConnect } from 'node:net'
 import type {
   KnowledgeDocument,
   KnowledgeDocumentInput,
@@ -39,7 +40,7 @@ import { describeResult } from './findings.ts'
 import { ApprovalGate } from './gate.ts'
 import { nid, redact } from './ids.ts'
 import { log } from './log.ts'
-import { incCounter, setModelRedactionEnabled } from './metrics.ts'
+import { incCounter, observeAssetProbeRound, setModelRedactionEnabled } from './metrics.ts'
 import type { ChatMessage, ChatModel, ChatTool, ChatToolCall } from './model.ts'
 import {
   ModelRedactor,
@@ -106,6 +107,34 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
   })
   await Promise.all(workers)
   return results
+}
+
+/** TCP 端口预检：只验证三次握手，不建立 SSH；连上即断开。 */
+function tcpPortCheck(host: string, port: number, timeoutMs: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const socket = netConnect({ host, port })
+    let settled = false
+    const done = (error?: Error): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      socket.removeAllListeners()
+      socket.destroy()
+      if (error) reject(error)
+      else resolve()
+    }
+    const timer = setTimeout(() => done(new Error('TCP 连接超时')), timeoutMs)
+    timer.unref?.()
+    socket.once('connect', () => done())
+    socket.once('error', (error) => done(error))
+  })
+}
+
+function tcpCheckErrorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  return /TCP 连接超时/.test(message)
+    ? 'TCP 连接超时：检查 IP、端口、网络和防火墙'
+    : `TCP 连接失败：${message}`
 }
 
 /** admin 在权限判断上等价于 operator + approver；自批红线仍然单独校验。 */
@@ -229,12 +258,18 @@ function parseToolArgs(raw: string): Record<string, unknown> {
 const METRICS_QL_ESCAPE_HINT =
   'MetricsQL 语法提示：双引号字符串按 Go 转义解析，正则里的点号要写成 \\\\.（例如 instance=~".*17\\\\.(10|11|12)"），或者改用字符类 [.]、反引号原始字符串；不要写成 \\.。修正查询后重新调用同一工具。'
 
-/** VictoriaMetrics 报字符串字面量非法时，把正确的正则转义写法带回给模型，避免反复试探。 */
-function metricsQlEscapeHint(outcome: ToolOutcome): string {
+const METRICS_QL_SERIES_LIMIT_HINT =
+  'VictoriaMetrics 序列上限提示：选择器没有带指标名，匹配序列数超过上限（series 接口默认 3 万，query/query_range 默认 30 万）。给查询加上具体指标名并用 label 收窄（例如 node_filesystem_avail_bytes{instance="..."}）；要枚举指标名用 metrics 工具、查标签值用 label_values，不要用只按 instance/namespace 的裸选择器，也不要靠 limit 参数规避。修正后重新调用同一工具。'
+
+/** VictoriaMetrics 常见 422：正则转义错误、无指标名选择器超序列上限，把修正写法带回给模型。 */
+function metricsHint(outcome: ToolOutcome): string {
   let message = ''
   if (outcome.status === 'error') message = outcome.error
   else if (outcome.status === 'denied') message = outcome.reason
-  return /cannot parse string literal/i.test(message) ? METRICS_QL_ESCAPE_HINT : ''
+  const hints: string[] = []
+  if (/cannot parse string literal/i.test(message)) hints.push(METRICS_QL_ESCAPE_HINT)
+  if (/number of (matching|unique) timeseries exceeds/i.test(message)) hints.push(METRICS_QL_SERIES_LIMIT_HINT)
+  return hints.join(' ')
 }
 
 function formatOutcomeForModel(outcome: ToolOutcome, limit: number): string {
@@ -261,7 +296,7 @@ function formatOutcomeForModel(outcome: ToolOutcome, limit: number): string {
   const formatted = text.length <= limit
     ? text
     : `${text.slice(0, limit)}…[结果已截断] 只基于已返回内容作答；需要更多数据时缩小查询范围（namespace/name/label selector），不要改用 kubectl、helm 等变更工具。`
-  const hint = metricsQlEscapeHint(outcome)
+  const hint = metricsHint(outcome)
   return hint ? `${formatted} ${hint}` : formatted
 }
 
@@ -514,6 +549,10 @@ export interface PlatformOptions {
    * 模型读 asset.list 时能看到后台最近一次的连接结果。
    */
   assetProbes?: Map<string, AssetProbeResult>
+  /** 后台资产连接测试并发数，默认 8，范围 1-64；只影响真实 SSH 登录的并行度。 */
+  assetProbeConcurrency?: number
+  /** 资产连接测试前的 TCP 端口预检超时，默认 3000ms，0 关闭；端口不通直接判 down。 */
+  assetProbeTcpTimeoutMs?: number
   /** 平台对外地址，用于告警任务深链；默认不带链接。 */
   publicUrl?: string
   /** 同时运行的告警任务上限，默认 3；超出直接忽略并计数，避免告警风暴。 */
@@ -686,6 +725,9 @@ export class Platform {
   private readonly assetProbes: Map<string, AssetProbeResult>
   /** 一轮探测没跑完时不再叠加，避免 SSH 会话越堆越多。 */
   private assetProbeRunning = false
+  /** 后台探测并发数和 TCP 预检超时；预检为 0 时直接走 SSH。 */
+  private readonly assetProbeConcurrency: number
+  private readonly assetProbeTcpTimeoutMs: number
   /**
    * 模型流式输出的当前步骤文本。配 Redis 时写 `live:<taskId>`，API 和 worker 分进程也能看到；
    * 没配时只放进程内。每次模型步骤结束时落一条 model.delta，运行中的内容通过 listEvents 合并返回。
@@ -714,6 +756,8 @@ export class Platform {
     this.actors = new Map(options.actors.map((actor) => [actor.id, actor]))
     this.store = options.store ?? new MemoryStore()
     this.assetProbes = options.assetProbes ?? new Map()
+    this.assetProbeConcurrency = clampInteger(options.assetProbeConcurrency ?? 8, 1, 64)
+    this.assetProbeTcpTimeoutMs = clampInteger(options.assetProbeTcpTimeoutMs ?? 3_000, 0, 30_000)
     this.redis = options.redis
     this.liveDeltaTtlMs = clampInteger(options.liveDeltaTtlMs ?? 120_000, 1_000, 3_600_000)
     this.alertCoordination = new AlertCoordinator(options.redis)
@@ -1515,7 +1559,7 @@ export class Platform {
 
   async listTasksPage(
     actorId: string,
-    filter: { status?: string; ownerId?: string; origin?: string },
+    filter: { status?: string; ownerId?: string; origin?: string; q?: string },
     page: { limit?: number; offset?: number } = {},
   ): Promise<{ tasks: Task[]; total: number }> {
     const actor = this.requireActor(actorId)
@@ -1524,6 +1568,7 @@ export class Platform {
       ...(filter.status ? { status: filter.status } : {}),
       ...(filter.ownerId ? { ownerId: filter.ownerId } : {}),
       ...(filter.origin ? { origin: filter.origin } : {}),
+      ...(filter.q ? { q: filter.q } : {}),
       ...(page.limit !== undefined ? { limit: page.limit } : {}),
       ...(page.offset !== undefined ? { offset: page.offset } : {}),
     })
@@ -2247,7 +2292,8 @@ export class Platform {
 
   /**
    * 后台连接测试：对配置齐全的资产（有主机、SSH 用户、凭证和已信任主机密钥）
-   * 真实建立一次 SSH 连接（含认证、跳板机和主机密钥校验），不执行命令。
+   * 先做 TCP 端口预检（默认 3 秒）快速识别不可达主机，再真实建立一次 SSH 连接
+   * （含认证、跳板机和主机密钥校验），不执行命令。
    * 缺配置的资产不发起连接，只记 blockedReason；没有手动入口，由 compose 定时调用。
    */
   async probeAssets(timeoutMs = 15_000): Promise<{
@@ -2255,9 +2301,11 @@ export class Platform {
     results: AssetProbeResult[]
     skipped?: boolean
   }> {
-    const checkedAt = new Date().toISOString()
+    const startedMs = Date.now()
+    const checkedAt = new Date(startedMs).toISOString()
     if (this.assetProbeRunning) {
       // 上一轮还没跑完（资产多、超时长），直接复用当前缓存，不再叠加登录。
+      incCounter('aiops_asset_probe_skipped_total')
       return { checkedAt, results: [...this.assetProbes.values()].map((item) => ({ ...item })), skipped: true }
     }
     this.assetProbeRunning = true
@@ -2269,7 +2317,7 @@ export class Platform {
         if (!keep.has(name)) this.assetProbes.delete(name)
       }
       const newlyDown: AssetProbeResult[] = []
-      const results = await mapLimit(all, 4, async (asset): Promise<AssetProbeResult> => {
+      const results = await mapLimit(all, this.assetProbeConcurrency, async (asset): Promise<AssetProbeResult> => {
         const host = asset.ip || asset.host
         const target = host ? `${host}:${asset.sshPort ?? 22}` : undefined
         const previousStatus = this.assetProbes.get(asset.name)?.status
@@ -2287,6 +2335,24 @@ export class Platform {
           return result
         }
         const startedAt = Date.now()
+        // 先探测 TCP 端口：firewall 丢包的主机不用等满 15 秒 SSH 超时。
+        // 走跳板机的资产目标网段通常不能直连，预检会误判，直接跳过交给 SSH。
+        if (this.assetProbeTcpTimeoutMs > 0 && !asset.sshJumpAsset) {
+          try {
+            await tcpPortCheck(host!, asset.sshPort ?? 22, this.assetProbeTcpTimeoutMs)
+          } catch (error) {
+            const result: AssetProbeResult = {
+              name: asset.name,
+              status: 'down',
+              checkedAt,
+              ...(target ? { target } : {}),
+              error: tcpCheckErrorMessage(error),
+            }
+            this.assetProbes.set(asset.name, result)
+            if (previousStatus !== 'down') newlyDown.push(result)
+            return result
+          }
+        }
         const controller = new AbortController()
         const timer = setTimeout(() => controller.abort(), timeout)
         timer.unref?.()
@@ -2327,6 +2393,7 @@ export class Platform {
       })
       // 结果落库供其他副本和重启后的页面复用；deleted 资产的旧记录一并清掉。
       for (const result of results) {
+        incCounter('aiops_asset_probe_assets_total', { status: result.status })
         await this.store.saveAssetProbe(result).catch((error) => {
           log.warn('资产探测结果落库失败', { name: result.name, error })
         })
@@ -2338,6 +2405,7 @@ export class Platform {
       return { checkedAt, results }
     } finally {
       this.assetProbeRunning = false
+      observeAssetProbeRound(Date.now() - startedMs)
     }
   }
 

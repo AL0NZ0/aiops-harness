@@ -1,6 +1,6 @@
 ---
 name: ssh-troubleshooting
-description: 通过 SSH 对已登记资产做主机侧只读取证（负载、内存、磁盘、进程、内核日志、网络、docker 版本、授权目录/文件），优先用 ssh.read / ssh.logs / ssh.ls / ssh.cat 直接取证，变更才走 ssh.exec 审批并校验主机密钥。
+description: 通过 SSH 对已登记资产做主机侧只读取证（负载、内存、磁盘、进程、内核日志、网络、GPU/PCI、docker 版本、授权目录/文件），优先用 ssh.read / ssh.logs / ssh.ls / ssh.cat 直接取证，变更才走 ssh.exec 审批并校验主机密钥。
 ---
 
 # SSH 主机排查
@@ -29,12 +29,14 @@ description: 通过 SSH 对已登记资产做主机侧只读取证（负载、�
 - **被拒一次就改用 `ssh.exec`**：`ssh.read` 报「不在只读白名单」后，换 `--version`、`systemctl show`、`ls`、`cat`、`journalctl` 的其它写法都不会通过，不要逐个试探；直接把原命令交给 `ssh.exec` 并等审批。同一条命令不要重复提交。
 - `ssh.read` 只接受固定模板：`systemctl status <unit> --no-pager` 必须带 `--no-pager`；`journalctl` 必须带 `-n N`（1..500）和 `--no-pager`。不接受管道、重定向、引号、通配符和命令替换，也不接受 `head` / `tail` 之类的截断参数。
 - 容器运行时只有 `docker version` 在白名单内；`docker info`、`docker ps`、`docker logs`、`docker inspect`、`kubectl version`、`ls`、`cat` 都不在，直接走 `ssh.exec`。
+- GPU / PCI 只读诊断也在白名单内，不需要审批：`nvidia-smi`、`nvidia-smi -L`、`nvidia-smi -q`、`nvidia-smi topo -m`、`nvidia-smi -i <N>`、`nvidia-smi -i <N> -q`、`nvidia-smi --query-gpu=<字段列表> --format=csv[,noheader][,nounits] [-i <N>]`、`nvidia-smi --query-compute-apps=<字段列表> --format=csv[,noheader][,nounits]`、`lspci [-D|-nn|-nnk|-v|-k] [-s <BDF>]`、`cat /proc/driver/nvidia/version`、`cat /proc/driver/nvidia/gpus/<BDF>/information`。`nvidia-smi -r`、`-pm`、`--gpu-reset`、`sudo nvidia-smi`、带管道或 `grep` 的写法仍需 `ssh.exec` 审批；`nvidia-smi -q` 多卡输出可能超过 64KB，按卡号用 `-i <N> -q` 分开看。
 - 只读检查示例（都是 `ssh.read` 命令）：
   - 负载与内存：`uptime`、`free -m`、`vmstat 1 3`
   - 磁盘：`df -h`、`df -i`、`lsblk`
   - 进程：`ps -eo pid,ppid,pcpu,pmem,etime,comm --sort=-pcpu`、`top -bn1`
   - 内核与系统日志：`dmesg -T --level=err,warn`、`journalctl -p err -n 100 --no-pager`、`systemctl --failed --no-pager`、`systemctl status <unit> --no-pager`
   - 网络：`ss -s`、`ss -lntp`、`ip -br addr`、`ip route`
+  - GPU / PCI：`nvidia-smi --query-gpu=index,name,memory.total,memory.used,utilization.gpu,temperature.gpu --format=csv`、`nvidia-smi -i 0 -q`、`nvidia-smi topo -m`、`lspci -nnk -s <BDF>`
 - 日志文件用 `ssh.logs`：`path` 必须在资产 `sshReadPaths` 内，`lines` 1..500（默认 200），`grep` 是固定字符串（不是正则，也不能带空格）。先按时间线看 `lines`，再逐步加 `grep` 收窄，不要一次拉满。
 - 看目录用 `ssh.ls`（一次一层，不递归）；读配置文件（`daemon.json`、unit 文件等）用 `ssh.cat`。两者路径都必须在 `sshReadPaths` 内，软链逃逸和类型不符会被拒绝；超过 64KB 的文件改用 `ssh.logs`。路径没被授权就如实说明缺哪条，让管理员在资产上补 `sshReadPaths`，不要换路径猜。
 - 禁止：交互式命令、`sudo` 修改系统、重启或停止服务、`kill`、`rm`/`mv`、改配置、写文件、重定向保存输出、`curl` 外部地址、读取私钥/凭据/token/环境文件。
